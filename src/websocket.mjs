@@ -33,16 +33,16 @@ export class SocketPeer extends EventEmitter {
     this.output = [];
     this.outputBytes = 0;
     this.delivery = Promise.resolve(); this.deliveryBytes = 0;
-    this.alive = true;
+    this.missed = 0;
     this.closed = false;
     socket.setNoDelay(true);
     socket.on('data', data => this.read(data));
     socket.on('error', () => this.close(1011));
-    socket.on('end', () => this.close(1000));
+    socket.on('end', () => this.close(1000, 'tcp-end'));
     socket.on('close', () => this.finish());
     this.heartbeat = setInterval(() => {
-      if (!this.alive) { this.close(1001); return; }
-      this.alive = false;
+      if (this.missed >= 3) { this.close(1001, 'heartbeat'); return; }
+      this.missed++;
       socket.write(frame(9));
     }, 30000);
     this.heartbeat.unref();
@@ -80,10 +80,10 @@ export class SocketPeer extends EventEmitter {
           if (!(code >= 3000 && code <= 4999 || code >= 1000 && code <= 1014 && ![1004, 1005, 1006].includes(code))) { this.close(1002); return; }
           try { decoder.decode(payload.subarray(2)); } catch { this.close(1007); return; }
         }
-        this.close(1000); return;
+        this.close(payload.length ? payload.readUInt16BE(0) : 1000, 'browser'); return;
       }
       if (opcode === 9) { this.socket.write(frame(10, payload)); continue; }
-      if (opcode === 10) { this.alive = true; continue; }
+      if (opcode === 10) { this.missed = 0; continue; }
       if (opcode === 0 && !this.fragmentOpcode || [1, 2].includes(opcode) && this.fragmentOpcode) { this.close(1002); return; }
       if ([1, 2].includes(opcode)) this.fragmentOpcode = opcode;
       this.fragments.push(payload); this.fragmentBytes += size;
@@ -152,8 +152,9 @@ export class SocketPeer extends EventEmitter {
     this.output = []; this.input = Buffer.alloc(0); this.fragments = [];
     this.emit('close');
   }
-  close(code = 1000) {
+  close(code = 1000, cause = 'gateway') {
     if (this.closed) return;
+    this.closeCode = code; this.closeCause = cause;
     const reason = Buffer.alloc(2); reason.writeUInt16BE(code);
     this.socket.end(frame(8, reason));
     const timer = setTimeout(() => this.socket.destroy(), 250);

@@ -67,6 +67,10 @@ function render(data) {
   $('#lan-state').textContent = data.lan ? '已开启' : '仅本机';
   $('#access-form').hidden = !data.local;
   $('#stop-open').hidden = !data.local;
+  $('#logout-device').hidden = data.local;
+  $('#logout-device').textContent = data.rememberedUntil ? '退出并忘记此设备' : '退出此设备';
+  $('#revoke-devices').hidden = !data.local;
+  $('#revoke-devices').textContent = '撤销全部远程登录（常用设备 '+data.deviceCount+' 台）';
   $('#cache-open').hidden = !data.local;
   $('#cache-open').disabled = cacheBusy || !storageState;
   $('#cache-confirm').disabled = cacheBusy;
@@ -169,6 +173,13 @@ async function storageStatus(force = false) {
   }).finally(() => { storageRequest = null; $('#storage-refresh').disabled = closed; });
   return storageRequest;
 }
+$('#logout-device').onclick = async () => {
+  try { await post('/api/logout'); location.replace('/'); } catch(e) { feedback('#action-message', e.message); }
+};
+$('#revoke-devices').onclick = async () => {
+  if (!confirm('所有远程设备将断开，下次连接需重新输入密码。继续吗？')) return;
+  try { await post('/api/revoke-devices'); await status(); feedback('#action-message','已撤销全部远程登录。'); } catch(e) { feedback('#action-message',e.message); }
+};
 async function status() {
   if (closed) return;
   if (statusRequest) return statusRequest;

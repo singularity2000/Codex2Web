@@ -140,7 +140,13 @@ test('one interface manages App launch, guarded LAN switching and persistent set
   assert.equal((await post('/api/network', { enabled: true })).status, 400);
   assert.equal((await post('/api/network', { enabled: true, authorized: 'true' })).status, 400);
   assert.equal((await status()).lan, false);
-  assert.equal((await post('/api/network', { enabled: true, authorized: true }, remoteCredentials)).status, 403);
+  assert.equal((await post('/api/network', { enabled: true, authorized: true }, remoteCredentials)).status, 401);
+  const fresh = gateway.auth.createSession(false,true);
+  const freshCredentials = {cookie:'c2w_session='+fresh.id,csrf:fresh.csrf};
+  assert.equal((await post('/api/network', { enabled: true, authorized: true }, freshCredentials)).status, 403);
+  assert.equal((await post('/api/revoke-devices', {}, freshCredentials)).status, 403);
+  assert.equal((await post('/api/logout', {}, freshCredentials)).status, 200);
+  assert.equal((await post('/api/logout', {}, freshCredentials)).status, 401);
   assert.equal((await post('/api/network', { enabled: true, authorized: true })).status, 202);
   await until(async () => (await status()).lan === true);
   assert.equal(gateway.server.address().address, '::');

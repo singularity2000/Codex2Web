@@ -70,7 +70,7 @@
     if (event.source !== globalThis && !fromPreload || !event.data || typeof event.data !== 'object') return;
     const data = event.data;
     if (data.type === 'remote-hosted-pip-video-frame') return;
-    if (data.type === 'connect-app-host') return;
+    if (['connect-app-host','codex_desktop:connect-app-data-worker','codex_desktop:connect-app-server-manager'].includes(data.type)) return;
     if (data.type === 'codex_desktop:git-worker-port') {
       const owner = gitRequests.get(data.requestId);
       if (!owner) return;
@@ -92,7 +92,20 @@
       try { return encode(await bridge[method](...input)); }
       catch (error) { if (method === 'connectGitWorker') gitRequests.delete(input[0]); throw error; }
     },
-    connect(clientId, portId) {
+    connect(clientId, portId, kind = 'host', second, hostId, generation) {
+      if (kind === 'worker' || kind === 'manager') {
+        const ids = kind === 'worker' ? [portId, second] : [portId];
+        if (ids.some(id => !id || ports.has(id))) throw new Error('Invalid channel id');
+        const transfer = ids.map(id => {
+          const channel = new MessageChannel();
+          register(channel.port2, clientId, id);
+          return channel.port1;
+        });
+        const message = kind === 'worker' ? {type: 'codex_desktop:connect-app-data-worker'} :
+          {type: 'codex_desktop:connect-app-server-manager', hostId, generation};
+        globalThis.postMessage(message, globalThis.location.origin, transfer);
+        return true;
+      }
       const { port1, port2 } = new MessageChannel();
       register(port2, clientId, portId);
       globalThis.postMessage({ type: 'connect-app-host', port: port1 }, globalThis.location.origin, [port1]);

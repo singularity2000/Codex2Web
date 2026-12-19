@@ -5,6 +5,8 @@ import { DATA_ROOT } from './paths.mjs';
 
 export function isLoopback(address = '') { return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(address); }
 
+const deviceHash = id => crypto.createHash('sha256').update(id).digest('hex');
+const month = 30 * 86400000;
 export class Auth {
   constructor(file = path.join(DATA_ROOT, 'settings.json')) {
     this.file = file;
@@ -16,7 +18,7 @@ export class Auth {
     if (typeof password !== 'string' || password.length < 10 || password.length > 256) throw new Error('访问密码需为 10–256 个字符。');
     const salt = crypto.randomBytes(16).toString('hex');
     this.settings.password = { salt, hash: crypto.scryptSync(password, salt, 32).toString('hex') };
-    this.save();
+    this.revokeRemote();
   }
   setLan(enabled) {
     this.settings.network = { ...this.settings.network, lan: enabled };
@@ -38,18 +40,43 @@ export class Auth {
     else this.failures.delete(address);
     return valid;
   }
-  createSession(local = false) {
+  devices() {
+    return (this.settings.devices || []).filter(d => d.expires > Date.now());
+  }
+  revokeRemote(id) {
+    this.settings.devices = id ? this.devices().filter(d => d.hash !== deviceHash(id)) : [];
+    for (const [key,s] of this.sessions) if (!s.local && (!id || id === key)) this.sessions.delete(key);
+    this.save();
+  }
+  createSession(local = false, remember = false) {
     const id = crypto.randomBytes(32).toString('hex');
     const session = { id, local, csrf: crypto.randomBytes(24).toString('hex'), expires: Date.now() + 24 * 3600000 };
+    if (!local && remember && this.settings.password) {
+      session.expires = Date.now() + month;
+      session.remembered = true;
+      const devices = this.devices();
+      if (devices.length >= 32) throw new Error('常用设备已满，请在电脑端清除授权。');
+      this.settings.devices = [...devices, { hash: deviceHash(id), expires: session.expires }];
+      this.save();
+    }
     this.sessions.set(id, session);
     return session;
   }
   getSession(req) {
     const id = /(?:^|;\s*)c2w_session=([^;]+)/.exec(req.headers.cookie || '')?.[1];
-    const session = this.sessions.get(id);
+    if (!id || !/^[a-f0-9]{64}$/.test(id)) return null;
+    let session = this.sessions.get(id);
+    if (!session && this.settings.password && this.settings.network?.lan) {
+      const hash = deviceHash(id);
+      const device = this.devices().find(d => d.hash === hash);
+      if (device) {
+        session = { id, local:false, remembered:true, expires:device.expires, csrf:crypto.randomBytes(24).toString('hex') };
+        this.sessions.set(id, session);
+      }
+    }
     if (session && session.expires > Date.now()) return session;
     if (session) this.sessions.delete(id);
     return null;
   }
-  cookie(session) { return `c2w_session=${session.id}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400`; }
+  cookie(session) { return `c2w_session=${session.id}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${session.remembered ? month / 1000 : 86400}`; }
 }

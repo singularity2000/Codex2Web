@@ -155,7 +155,7 @@
       entry.flushing = true;
       try {
         if (!connected) await ready;
-        if (metrics.transport !== 'websocket') await nativeReady;
+        await nativeReady;
         while (entry.batch.length && !pageClosed && ports.has(id)) {
           const values = [];
           let bytes = 0;
@@ -211,6 +211,37 @@
     }
     for (const fn of listeners.get(message.channel) || []) fn({}, ...args);
   }
+  let recovering = false, retryTimer, checking = false, attempts = 0;
+  function recover() {
+    if (pageClosed || !recovering || document.hidden || checking || attempts >= 7) return;
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(async () => {
+      if (document.hidden || pageClosed || checking) return;
+      checking = true; attempts++;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      try {
+        const response = await fetch('/api/health', {cache:'no-store',signal:controller.signal});
+        const health = await response.json();
+        if (health.application === 'codex2web' && health.state === 'ready' && !document.hidden && !pageClosed) {
+          const draft = [...document.querySelectorAll('[contenteditable=true],textarea,input[type=file]')]
+            .some(el => el.files?.length || (el.value || el.textContent || '').trim() || el.querySelector('img,[data-attachment]'));
+          if (draft) { showNotice('连接中断，请先保存草稿再重新连接。', true); return; }
+          const key = 'c2w-last-recovery';
+          if (Date.now() - Number(sessionStorage.getItem(key)) < 60000) return;
+          sessionStorage.setItem(key,String(Date.now()));
+          location.reload(); return;
+        }
+      } catch { /* Retry when the gateway is reachable. */ }
+      finally { clearTimeout(timeout); checking = false; }
+      recover();
+    }, Math.min(10000, 800 * 2 ** attempts));
+  }
+  window.addEventListener('online', () => { attempts = 0; recover(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { attempts = 0; recover(); } });
+  window.addEventListener('pageshow', e => {
+    if (e.persisted && pageClosed) { pageClosed = false; recovering = true; showNotice('正在恢复工作区…',true); recover(); }
+  });
   function failSocket(message) {
     connected = false;
     clearTimeout(drainTimer); drainTimer = null;
@@ -250,22 +281,38 @@
       }).catch(error => { failSocket(error.message); socket.close(); });
     };
     socket.onerror = () => { if (!socketEstablished) useHttp(); };
-    socket.onclose = () => {
+    socket.onclose = event => {
       clearTimeout(socketTimer);
       if (!socketEstablished) useHttp();
-      else failSocket('实时连接已断开，未确认的操作不会自动重发。请重新连接。');
+      else if (!pageClosed) {
+        failSocket('实时连接已断开，未确认的操作不会自动重发。');
+        if ([1000,1001,1005,1006,1011,1012,1013].includes(event.code)) { recovering = true; recover(); }
+      }
     };
   }
   useSocket();
   window.addEventListener('pagehide', () => {
-    pageClosed = true; clearTimeout(socketTimer); events?.close(); socket?.close();
+    pageClosed = true; clearTimeout(retryTimer); clearTimeout(socketTimer); events?.close(); socket?.close();
     failSocket('网页已关闭');
     for (const entry of ports.values()) { clearTimeout(entry.timer); entry.batch = []; entry.port.close(); }
     ports.clear();
     void fetch('/api/client-close', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json', 'X-C2W-CSRF': cfg.csrf }, body: JSON.stringify({ clientId: cfg.clientId }) }).catch(() => {});
   });
   window.addEventListener('message', event => {
-    if (event.source !== window || event.data?.type !== 'connect-app-host') return;
+    if (event.source !== window) return;
+    const type = event.data?.type;
+    if (type !== 'connect-app-host') {
+      if (event.origin !== location.origin) return;
+      const worker = type === 'codex_desktop:connect-app-data-worker';
+      if (!worker && type !== 'codex_desktop:connect-app-server-manager') return;
+      if (event.ports.length !== (worker ? 2 : 1)) return;
+      const ids = event.ports.map(() => crypto.randomUUID());
+      const ready = request({ operation: 'connect', portId: ids[0], kind: worker ? 'worker' : 'manager',
+        second: ids[1], hostId: event.data.hostId, generation: event.data.generation });
+      event.ports.forEach((port, i) => relay(port, ids[i], ready));
+      ready.catch(error => { event.ports.forEach((port, i) => { port.close(); ports.delete(ids[i]); }); showNotice(error.message, true); });
+      return;
+    }
     const port = event.data.port || event.ports[0]; if (!port) return;
     const id = crypto.randomUUID();
     // Register before native startup messages arrive. HTTP waits for its connect
@@ -312,15 +359,142 @@
   window.codexWindowType = 'electron';
   document.documentElement.dataset.theme = target.getSystemThemeVariant();
 
-  async function uploadFiles(files) {
-    for (const file of files) {
-      if (filePaths.has(file)) continue;
+  async function sendFile(file) {
+      if (filePaths.has(file)) return filePaths.get(file);
       const response = await fetch(`/api/upload?clientId=${cfg.clientId}&name=${encodeURIComponent(file.name)}`, { method: 'POST', headers: { 'X-C2W-CSRF': cfg.csrf }, body: file });
       const result = await response.json(); if (!response.ok) throw new Error(result.error);
       filePaths.set(file, result.path);
-    }
+      return result.path;
   }
+  async function uploadFiles(files) { for (const file of files) await sendFile(file); }
+function installMobile(sendFile, showNotice) {
+  const phone = matchMedia('(max-width: 760px), (pointer: coarse) and (max-width: 1024px)');
+  const active = () => phone.matches;
+  function pick(imagesOnly) {
+    return new Promise((resolve, reject) => {
+      const input = document.createElement('input');
+      input.type = 'file'; input.multiple = true; input.hidden = true;
+      if (imagesOnly) input.accept = 'image/*';
+      input.dataset.c2wPicker = 'true';
+      document.body.append(input);
+      input.oncancel = () => { input.remove(); resolve(null); };
+      input.onchange = async () => {
+        const files = Array.from(input.files || []);
+        input.remove();
+        if (!files.length) return resolve(null);
+        const progress = document.createElement('div');
+        progress.id = 'c2w-transfer'; progress.setAttribute('role','status');
+        document.body.append(progress);
+        try {
+          if (files.some(file => file.size > 100 * 1024 * 1024)) throw Error('单个附件限 100 MB');
+          const selected = [];
+          for (const file of files) {
+            progress.textContent = `正在上传 ${selected.length+1}/${files.length} · ${file.name}`;
+            const path = await sendFile(file);
+            selected.push({fsPath:path, path, label:file.name, isDirectory:false, type:'file'});
+          }
+          resolve({files:selected});
+        } catch (error) { showNotice('附件上传失败：'+error.message); reject(error); }
+        finally { progress.remove(); }
+      };
+      try { input.click(); } catch (err) { input.remove(); reject(err); }
+    });
+  }
+  window.__c2wMobile = {active,pick};
+  document.addEventListener('DOMContentLoaded', () => {
+    const root = document.documentElement;
+    const toggle = document.createElement('button');
+    toggle.id='c2w-menu'; toggle.type='button'; toggle.textContent='☰';
+    toggle.setAttribute('aria-label','侧栏');
+    const shade = document.createElement('button');
+    shade.id='c2w-shade'; shade.type='button'; shade.setAttribute('aria-label','关闭侧栏');
+    document.body.append(shade,toggle);
+    // Desktop restores editor/search focus when switching panes. On touch
+    // devices that focus inherits the tap and opens the software keyboard.
+    const panelGestureTarget = '[data-app-shell-workspace-layout-toggle="right-panel"],button[aria-label="Show tabs"],button[aria-label="Hide tabs"],[data-app-shell-tab-close-button],[data-app-shell-tab-row] [role="tab"]';
+    const editable = el => el?.isContentEditable || el?.matches?.('textarea,input:not([type]),input:is([type=text],[type=search],[type=url],[type=email],[type=tel],[type=number],[type=password])');
+    let suppressUntil = 0;
+    function panelGesture(event) {
+      if (!active()) return;
+      if (editable(event.target) || !event.target.closest?.(panelGestureTarget)) {
+        if (event.type === 'pointerdown' || editable(event.target)) suppressUntil = 0;
+        return;
+      }
+      suppressUntil = performance.now() + 1200;
+      if (editable(document.activeElement)) document.activeElement.blur();
+    }
+    window.addEventListener('pointerdown', panelGesture, true);
+    window.addEventListener('click', panelGesture, true);
+    window.addEventListener('keydown', () => { suppressUntil = 0; }, true);
+    const nativeFocus = HTMLElement.prototype.focus;
+    HTMLElement.prototype.focus = function (...args) {
+      if (performance.now() < suppressUntil && active() && editable(this)) return;
+      return nativeFocus.apply(this, args);
+    };
+    window.addEventListener('focus', event => {
+      if (performance.now() < suppressUntil && active() && editable(event.target)) event.target.blur();
+    }, true);
+    // Match the status bar to the actual workspace theme, including manual theme changes.
+    const tint = document.querySelector('meta[name="theme-color"]') || document.createElement('meta');
+    tint.name = 'theme-color';
+    if (!tint.parentNode) document.head.append(tint);
+    function syncTint() {
+      if (!active()) return;
+      const color = getComputedStyle(document.getElementById('c2w-menu') || root).backgroundColor;
+      if (color && color !== 'rgba(0, 0, 0, 0)' && tint.content !== color) tint.content = color;
+    }
+    const themeObserver = new MutationObserver(syncTint);
+    for (const node of [root, document.body]) themeObserver.observe(node, {attributes:true,attributeFilter:['class','data-theme','data-color-scheme']});
+    window.addEventListener('load',syncTint);
+    matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change',syncTint);
+    requestAnimationFrame(syncTint);
+    function setOpen(open) {
+      root.toggleAttribute('data-c2w-open',open);
+      toggle.setAttribute('aria-expanded',String(open));
+      toggle.textContent=open?'×':'☰';
+    }
+    const viewport = window.visualViewport;
+    function syncViewport(){
+      if(!active() || (viewport && Math.abs(viewport.scale-1)>0.02)) return;
+      const top = Math.max(0, Math.round(viewport?.offsetTop || 0));
+      const height = Math.floor(viewport?.height || window.innerHeight);
+      if(height <= 0) return;
+      root.style.setProperty('--c2w-height',height+'px');
+      root.style.setProperty('--c2w-top',top+'px');
+    }
+    let resizeFrame;
+    function scheduleViewport(){
+      cancelAnimationFrame(resizeFrame);
+      resizeFrame=requestAnimationFrame(syncViewport);
+    }
+    viewport?.addEventListener('resize',scheduleViewport);
+    viewport?.addEventListener('scroll',scheduleViewport);
+    window.addEventListener('resize',scheduleViewport);
+    window.addEventListener('pageshow',scheduleViewport);
+    document.addEventListener('focusout',()=>setTimeout(scheduleViewport,350));
+    function update(){root.toggleAttribute('data-c2w-phone',active());setOpen(false);syncViewport()}
+    update();phone.addEventListener('change',update);
+    const panel='.app-shell-left-panel,[data-app-shell-leading-sidebar]';
+    toggle.onclick=()=>{
+      const open=!root.hasAttribute('data-c2w-open');
+      if(open && !Array.from(document.querySelectorAll(panel)).some(el=>el.offsetWidth>5)){
+        document.querySelector('[data-app-shell-sidebar-toggle]:not([disabled])')?.click();
+      }
+      setOpen(open);
+    };
+    shade.onclick=()=>setOpen(false);
+    document.addEventListener('keydown',e=>{if(e.key==='Escape')setOpen(false)});
+    document.addEventListener('click',event=>{
+      if(!active() || !root.hasAttribute('data-c2w-open'))return;
+      const el=event.target;
+      if(!el.closest(panel)||el.closest('input,[aria-haspopup],[aria-expanded],[role=menu],textarea'))return;
+      if(el.closest('a,button,[role=button],[role=tab],[role=option],[data-thread-id],[data-testid*=thread]'))setTimeout(()=>setOpen(false),0);
+    },true);
+  });
+}
+  installMobile(sendFile, showNotice);
   document.addEventListener('change', event => {
+    if (event.target.dataset?.c2wPicker) return;
     const files = [...(event.target.files || [])];
     if (!files.length || files.every(file => filePaths.has(file))) return;
     event.stopImmediatePropagation();
