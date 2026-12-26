@@ -99,7 +99,9 @@
       catch (error) { if (method === 'connectGitWorker') gitRequests.delete(input[0]); throw error; }
     },
     connect(clientId, portId, { kind = 'host', second, hostId, generation } = {}) {
-      const ids = kind === 'worker' ? [portId, second] : [portId];
+      if (!Object.hasOwn(connectTypes, kind)) throw new Error('Unsupported connection');
+      const ids = [portId];
+      if (kind === 'worker') ids.push(second);
       if (ids.some(id => !id || ports.has(id)) || new Set(ids).size !== ids.length) throw new Error('Invalid MessagePort');
       const transfer = [];
       try {
@@ -111,7 +113,7 @@
         const message = { type: connectTypes[kind] };
         if (kind === 'host') message.port = transfer[0];
         if (kind === 'manager') Object.assign(message, { hostId, generation });
-        globalThis.postMessage(message, globalThis.location.origin, transfer);
+        globalThis.postMessage(message, { targetOrigin: globalThis.location.origin, transfer });
         return true;
       } catch (error) {
         for (const id of ids) agent.closePort(clientId, id);

@@ -25,62 +25,83 @@ export function discoverApp(explicit, installations = windowsInstallations()) {
   throw new Error('找不到可用的 Codex 桌面安装包。可用 --app 指定包含 resources/app.asar 的安装目录。');
 }
 
-// Split archive and IPC alias support adapted from Wynn Zeng (Crepusveniet), PR #1.
+// Read the desktop metadata once. A split installation needs a second reader
+// only for the web entry and its resource fingerprint.
 function inspectInstallation(root, packages) {
   const resources = path.join(root, 'resources');
-  const mainPath = path.join(resources, 'app.asar');
-  if (!fs.existsSync(mainPath)) return;
+  const desktopFile = path.join(resources, 'app.asar');
+  if (!fs.existsSync(desktopFile)) return;
   const executable = ['ChatGPT.exe', 'Codex.exe'].map(name => path.join(root, name)).find(file => fs.existsSync(file));
   if (!executable) return;
-  const metadata = new AsarReader(mainPath);
-  let archive = metadata;
+  const desktop = new AsarReader(desktopFile);
   try {
-    if (!metadata.entry('webview/index.html')) {
-      const webPath = path.join(resources, 'webview.asar');
-      if (!fs.existsSync(webPath)) return;
-      archive = new AsarReader(webPath);
-      if (!archive.entry('webview/index.html')) return;
-    }
-    if (!/<head\b[^>]*>/i.test(archive.read('webview/index.html').toString('utf8'))) return;
-    const pkg = metadata.json('package.json');
-    if (typeof pkg.version !== 'string' || !pkg.version) return;
+    const { version, main } = desktop.json('package.json');
+    if (typeof version !== 'string' || !version) return;
     const preloadFile = '.vite/build/preload.js';
-    const preload = metadata.entry(preloadFile) ? metadata.read(preloadFile).toString('utf8') : '';
-    const channels = discoverChannels(preload);
-    const required = ['codex_desktop:message-from-view', 'codex_desktop:connect-app-host'];
-    const sourceHeaderHash = archive.headerHash();
-    const asarBytes = fs.statSync(archive.file).size;
-    const fingerprint = crypto.createHash('sha256');
-    if (archive !== metadata) fingerprint.update(metadata.headerHash() + ':');
-    fingerprint.update('web-adapter-3:');
-    fingerprint.update(sourceHeaderHash + ':' + asarBytes);
+    const source = desktop.entry(preloadFile) ? desktop.read(preloadFile).toString() : '';
+    const channels = discoverChannels(source);
+    const missing = ['codex_desktop:message-from-view', 'codex_desktop:connect-app-host']
+      .filter(required => !channels.includes(required));
+    const web = inspectWebResources(desktop, resources);
+    if (!web) return;
     const actualExe = fs.realpathSync(executable);
     return {
-      root: fs.realpathSync(root), resources, asarPath: archive.file, executable: actualExe,
+      root: fs.realpathSync(root), resources, executable: actualExe, ...web,
       launchTarget: windowsLaunchTarget(actualExe, packages),
-      version: String(pkg.version), main: String(pkg.main || '').replaceAll('\\', '/'), preloadFile,
-      methods: derivePreloadMethods(preload), channels, missing: required.filter(channel => !channels.includes(channel)),
-      fingerprint: fingerprint.digest('hex').slice(0, 20), sourceHeaderHash, asarBytes, compatibleStructure: required.every(channel => channels.includes(channel)),
+      version, main: String(main || '').replaceAll('\\', '/'), preloadFile,
+      methods: derivePreloadMethods(source), channels, missing, compatibleStructure: !missing.length,
     };
-  } finally {
-    if (archive !== metadata) archive.close();
-    metadata.close();
-  }
+  } finally { desktop.close(); }
 }
 
-// Track literal channels and unambiguous bindings actually used by IPC calls.
+function inspectWebResources(desktop, resources) {
+  const entry = 'webview/index.html';
+  const reader = desktop.entry(entry) ? desktop : new AsarReader(path.join(resources, 'webview.asar'));
+  try {
+    if (!reader.entry(entry) || !/<head\b[^>]*>/i.test(reader.read(entry).toString())) return;
+    const sourceHeaderHash = reader.headerHash();
+    const asarBytes = fs.statSync(reader.file).size;
+    const fingerprint = crypto.createHash('sha256');
+    if (reader !== desktop) fingerprint.update(desktop.headerHash() + ':');
+    fingerprint.update('web-adapter-3:');
+    fingerprint.update(sourceHeaderHash + ':' + asarBytes);
+    return { asarPath: reader.file, sourceHeaderHash, asarBytes, fingerprint: fingerprint.digest('hex').slice(0, 20) };
+  } finally { if (reader !== desktop) reader.close(); }
+}
+
+// Tokenize the subset of preload syntax we can recognize without executing it.
+// Ignore comments, string contents and computed arguments. An alias must point
+// to a single channel across the bundle, even if minification reuses names.
+const ipcMethods = new Set(['send', 'sendSync', 'invoke', 'postMessage']);
+const tokens = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[\w$]+|\S/g;
+function literal(token) {
+  if (!token || !['"', "'", '`'].includes(token[0])) return;
+  const value = token.slice(1, -1);
+  if (/^[\w:.-]+$/.test(value)) return value;
+}
+
 export function discoverChannels(source) {
-  const bindings = new Map();
-  for (const [, name, channel] of source.matchAll(/(?:\b(?:const|let|var)\s+|,\s*)([\w$]+)\s*=\s*["'](codex_desktop:[\w:-]+)["']/g)) {
-    bindings.set(name, bindings.has(name) && bindings.get(name) !== channel ? null : channel);
+  const words = (source.match(tokens) || []).filter(word => !word.startsWith('//') && !word.startsWith('/*'));
+  const aliases = new Map(), argumentsSeen = [];
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
+    if (word === '=' && ['var', 'const', 'let', ','].includes(words[i - 2])) {
+      const value = literal(words[i + 1]);
+      if (!value?.startsWith('codex_desktop:')) continue;
+      const key = words[i - 1];
+      if (!aliases.has(key)) aliases.set(key, new Set());
+      aliases.get(key).add(value);
+    }
+    if (word !== 'ipcRenderer' || words[i + 1] !== '.' || !ipcMethods.has(words[i + 2])) continue;
+    if (words[i + 3] === '(' && [',', ')'].includes(words[i + 5])) argumentsSeen.push(words[i + 4]);
   }
-  const channels = new Set();
-  const calls = /\bipcRenderer\.(?:invoke|send|sendSync|postMessage)\(\s*(?:["']([^"'\n]+)["']|([\w$]+))\s*(?=[,)])/g;
-  for (const [, literal, name] of source.matchAll(calls)) {
-    const channel = literal || bindings.get(name);
-    if (channel) channels.add(channel);
+  const resolved = new Set();
+  for (const argument of argumentsSeen) {
+    const values = aliases.get(argument);
+    if (values?.size === 1) resolved.add(values.values().next().value);
+    else if (literal(argument)) resolved.add(literal(argument));
   }
-  return [...channels];
+  return Array.from(resolved);
 }
 
 export function derivePreloadMethods(source) {

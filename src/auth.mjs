@@ -90,8 +90,8 @@ export class Auth {
     return session;
   }
   getSession(req) {
-    const id = /(?:^|;\s*)c2w_session=([^;]+)/.exec(req.headers.cookie || '')?.[1];
-    if (!id || !/^[a-f0-9]{64}$/.test(id)) return null;
+    const id = /(?:^|;\s*)c2w_session=([0-9a-f]{64})(?=;|$)/.exec(req.headers.cookie || '')?.[1];
+    if (!id) return null;
     const session = this.sessions.get(id);
     if (session && session.expires > Date.now()) return session;
     this.sessions.delete(id);

@@ -60,3 +60,13 @@ test('missing or corrupt webviews fail clearly and a missing channel is marked i
   assert.equal(inspect().compatibleStructure, false);
   assert.equal(inspect().missing.length, 2);
 });
+
+test('preload scanner ignores commented calls, quoted examples and computed channels', () => {
+  const source = [
+    '/* x.ipcRenderer.send("comment") */ const $ipc = "codex_desktop:real";',
+    'const sample = \'x.ipcRenderer.invoke("example")\'; // x.ipcRenderer.send("ignored")',
+    'x.ipcRenderer.sendSync($ipc + suffix); x.ipcRenderer.postMessage(/* tag */ $ipc, null);',
+    'x.ipcRenderer.invoke(`codex_desktop:static`); x.ipcRenderer.send($ipc);',
+  ].join('\n');
+  assert.deepEqual(discoverChannels(source), ['codex_desktop:real', 'codex_desktop:static']);
+});
