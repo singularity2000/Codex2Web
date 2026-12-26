@@ -5,20 +5,33 @@ import crypto from 'node:crypto';
 import { createGzip, gunzip, constants } from 'node:zlib';
 import { promisify } from 'node:util';
 import { Auth, isLoopback } from './auth.mjs';
+import { readWebAsset } from './mobile-assets.mjs';
 import { AsarReader } from './asar.mjs';
 import { DesktopBridge } from './desktop-bridge.mjs';
 import { AppLifecycle } from './app-lifecycle.mjs';
 import { discoverApp } from './discovery.mjs';
+import { refreshInstallations } from './windows-app.mjs';
 import { PROJECT_ROOT, DATA_ROOT } from './paths.mjs';
 import { encode } from './wire.mjs';
 import { networkAccess } from './network.mjs';
-import { ResourceCache, contentEncoding, pack, sendResource } from './assets.mjs';
+import { ResourceCache, contentEncoding, pack, sendResource, workspaceHtml } from './assets.mjs';
 import { upgradeSocket } from './websocket.mjs';
 import { StorageInventory } from './storage.mjs';
-import { extractStartupIcon } from './icon.mjs';
+import { extractStartupIcon, fallbackIcon } from './icon.mjs';
 
 const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff': 'font/woff', '.woff2': 'font/woff2', '.wasm': 'application/wasm' };
 const clientPattern = /^[a-f0-9-]{36}$/;
+function connectionArgs(clientId, { portId, kind, second, hostId, generation }) {
+  if (kind === undefined) return [clientId, portId];
+  if (kind === 'worker' && typeof second === 'string' && clientPattern.test(second) && second !== portId) {
+    return [clientId, portId, { kind, second }];
+  }
+  if (kind === 'manager' && typeof hostId === 'string' && hostId.length <= 512 &&
+      (typeof generation === 'string' || Number.isFinite(generation))) {
+    return [clientId, portId, { kind, hostId, generation }];
+  }
+  throw new Error('Invalid desktop connection');
+}
 const unzip = promisify(gunzip);
 const { version } = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
 
@@ -35,8 +48,12 @@ const readJson = async req => {
 };
 
 export async function startGateway(options = {}) {
-  let app = options.app || discoverApp(options.appPath);
-  let archive = new AsarReader(app.asarPath);
+  // Bring up diagnostics before asking Windows for the installed package.
+  let app = options.app;
+  let archive = app && new AsarReader(app.asarPath);
+  let discoveryError = '', checkedAt = 0;
+  const scanning = new AbortController();
+  const discover = options.discover || (async () => discoverApp(options.appPath, await refreshInstallations(scanning.signal)));
   const dataRoot = options.dataRoot || DATA_ROOT;
   const metadataFile = options.metadataFile || path.join(dataRoot, 'gateway.json');
   const auth = new Auth(options.settingsFile || path.join(dataRoot, 'settings.json'));
@@ -76,6 +93,11 @@ export async function startGateway(options = {}) {
     client.stream?.destroy();
     clients.delete(id); client.socket?.close(); bridge.closeClient(id);
   }
+  function expireClients() {
+    const now = Date.now();
+    for (const [id, session] of auth.sessions) if (session.expires <= now) auth.sessions.delete(id);
+    for (const [id, client] of clients) if (!auth.sessions.has(client.sessionId)) dispose(id);
+  }
   function access(req) {
     const url = new URL(req.url, `http://${req.headers.host || ''}`);
     const { hosts, addresses } = networkAccess(server.address().port, options.networkInterfaces?.());
@@ -84,11 +106,12 @@ export async function startGateway(options = {}) {
     return { url, addresses };
   }
   async function native(body, client, bytes = Buffer.byteLength(JSON.stringify(body))) {
-    const permitted = { call: ['call', [client.id, body.method, body.args]], connect: ['connect', [client.id, body.portId]],
+    const permitted = { call: ['call', [client.id, body.method, body.args]], connect: ['connect', null],
       send: ['send', [client.id, body.portId, body.data]], 'send-batch': ['sendBatch', [client.id, body.portId, body.data]], close: ['closePort', [client.id, body.portId]] };
     const entry = permitted[body.operation];
     if (!Object.hasOwn(permitted, body.operation) || client.pending >= 512 || client.pendingBytes + bytes > 16 * 1024 * 1024) throw new Error(Object.hasOwn(permitted, body.operation) ? '操作积压，请检查网络后重新连接。' : 'Unsupported operation');
     if (body.operation !== 'call' && !clientPattern.test(body.portId || '')) throw new Error('Invalid port');
+    if (body.operation === 'connect') entry[1] = connectionArgs(client.id, body);
     if (body.operation === 'send-batch' && (!Array.isArray(body.data) || !body.data.length || body.data.length > 64)) throw new Error('Invalid message batch');
     client.pending++; client.pendingBytes += bytes; client.metrics.requests++;
     const received = performance.now();
@@ -115,14 +138,43 @@ export async function startGateway(options = {}) {
     if (message.clientId) { const client = clients.get(message.clientId); if (client) push(client, message); }
     else for (const client of clients.values()) push(client, message);
   });
-  bridge.on('reset', () => { for (const client of clients.values()) push(client, { type: 'reset', reason: 'App connection changed' }); });
 
-  async function connect() {
-    if (bridge.state === 'ready') return;
-    const current = options.app || discoverApp(options.appPath);
-    if (current.fingerprint !== app.fingerprint) { archive.close(); app = current; archive = new AsarReader(app.asarPath); assets.clear(); inventory.invalidate(); warmGeneration++; void warmAssets(); }
-    await bridge.connect();
+  let connecting;
+  const mismatch = () => bridge.state === 'ready' && bridge.snapshot?.version && bridge.snapshot.version !== app?.version;
+  function connect(force = false) {
+    if (stopping || (!force && bridge.state === 'ready' && !mismatch() && app)) return;
+    if (!connecting) connecting = refreshAndConnect(force).finally(() => { connecting = null; });
+    return connecting;
   }
+  function retry() { connect()?.catch(error => bridge.log('error', error.message)); }
+  async function refreshAndConnect(force) {
+    // A closed desktop should not cause a PowerShell launch on every HTTP poll.
+    if (!options.app && (!app || force || bridge.state === 'disconnected' || mismatch() || Date.now() - checkedAt > 60000)) {
+      try {
+        const current = await discover();
+        if (stopping) return;
+        if (current.missing?.length) throw new Error('当前 Codex 缺少必要的通信接口，请检查兼容性。');
+        const changed = current.fingerprint !== app?.fingerprint || current.asarPath !== app?.asarPath;
+        if (changed) {
+          const replacement = new AsarReader(current.asarPath);
+          archive?.close(); archive = replacement;
+          assets.clear(); inventory.invalidate(); warmGeneration++;
+        }
+        app = current; checkedAt = Date.now(); discoveryError = '';
+        if (changed) void warmAssets();
+      } catch (error) {
+        if (stopping) return;
+        discoveryError = error.message;
+        bridge.log('error', discoveryError);
+        return;
+      }
+    }
+    if (bridge.state !== 'ready') await bridge.connect();
+  }
+  bridge.on('reset', () => {
+    for (const client of clients.values()) push(client, { type: 'reset', reason: 'App connection changed' });
+    if (!stopping) setTimeout(retry, 400).unref();
+  });
   async function warmAssets() {
     const reader = archive, fingerprint = app.fingerprint;
     const generation = warmGeneration;
@@ -139,7 +191,7 @@ export async function startGateway(options = {}) {
         if (fingerprint !== app.fingerprint || stopping || generation !== warmGeneration) break;
         for (const encoding of ['gzip', 'br']) {
           if (generation !== warmGeneration || stopping) break;
-          await assets.get(`${fingerprint}:${entry}`, () => reader.readAsync(entry), encoding);
+          await assets.get(`${fingerprint}:${entry}`, () => readWebAsset(reader, entry), encoding);
         }
       }
     } catch (error) { if (!stopping) bridge.log('info', `资源预热未完成，将按需加载：${error.message}`); }
@@ -161,24 +213,24 @@ export async function startGateway(options = {}) {
       }
       if (url.pathname === '/api/health') return json(res, { application: 'codex2web', version, state: bridge.state, ...(local ? { pid: process.pid, launcher: process.env.CODEX2WEB_LAUNCHER || 'direct' } : {}) });
       if (url.pathname === '/api/login' && req.method === 'POST') {
-        const { password } = await readJson(req);
+        const { password, remember, deviceName } = await readJson(req);
         if (!auth.verifyPassword(password, req.socket.remoteAddress)) return json(res, { error: auth.settings.password ? '访问密码不正确' : '请先在主电脑设置访问密码' }, 401);
-        session = auth.createSession(local); res.setHeader('Set-Cookie', auth.cookie(session)); return json(res, { ok: true });
+        if (session && !session.local) { auth.logout(session); expireClients(); }
+        session = auth.createSession(local, remember, deviceName); res.setHeader('Set-Cookie', auth.cookie(session)); return json(res, { ok: true });
       }
       if (url.pathname === '/') {
         res.writeHead(200, { 'Content-Type': mime['.html'], 'Cache-Control': 'no-store' });
         return res.end(fs.readFileSync(path.join(PROJECT_ROOT, 'web', session ? 'index.html' : 'login.html')));
       }
-      if (['/dashboard.js', '/dashboard.css', '/theme.js', '/i18n.js', '/bridge.js', '/mobile.css'].includes(url.pathname)) {
+      if (['/dashboard.js', '/dashboard.css', '/theme.js', '/i18n.js', '/bridge.js', '/recovery.js', '/mobile.js', '/mobile.css'].includes(url.pathname)) {
         const file = path.join(PROJECT_ROOT, 'web', path.basename(url.pathname));
         const value = await assets.get(`gateway:${version}:${url.pathname}`, () => fs.promises.readFile(file), contentEncoding(req.headers['accept-encoding']));
         return sendResource(req, res, value, mime[path.extname(file)], url.searchParams.get('v') === version ? 'private, max-age=31536000, immutable' : 'private, no-cache');
       }
       if (url.pathname === '/favicon.svg' && req.method === 'GET') {
-        const key = `${app.fingerprint}:favicon`;
-        const read = async () => extractStartupIcon((await archive.readAsync('webview/index.html')).toString('utf8')) || Buffer.alloc(0);
-        const raw = await assets.get(key, read);
-        if (!raw.data.length) { res.writeHead(204, { 'Cache-Control': 'no-cache' }); return res.end(); }
+        const reader = archive;
+        const key = (app?.fingerprint || 'default') + ':favicon';
+        const read = async () => reader && extractStartupIcon((await reader.readAsync('webview/index.html')).toString('utf8')) || fallbackIcon;
         const value = await assets.get(key, read, contentEncoding(req.headers['accept-encoding']));
         return sendResource(req, res, value, mime['.svg'], 'private, no-cache');
       }
@@ -211,25 +263,43 @@ export async function startGateway(options = {}) {
         } finally { cacheClearing = false; }
       }
       if (url.pathname === '/api/status') {
-        const appStatus = bridge.state === 'ready' ? { running: true, available: true } : await lifecycle.status();
-        return json(res, { csrf: session.csrf, gatewayVersion: version, app: { version: app.version, fingerprint: app.fingerprint, ...appStatus }, bridge: { state: bridge.state, port: bridge.port, version: bridge.snapshot?.version },
+        const error = discoveryError || (mismatch() ? '运行中的 App 和界面版本不同，请完成更新后重新检测。' : '');
+        const appStatus = !app || error ? { available: false, checking: !error, error } :
+          bridge.state === 'ready' ? { running: true, available: true } :
+          typeof app.running === 'boolean' ? { available: true, running: app.running, starting: Boolean(lifecycle.starting) || Date.now() - (lifecycle.launchedAt || 0) < 20000 } : await lifecycle.status();
+        return json(res, { csrf: session.csrf, gatewayVersion: version, app: { version: app?.version || '—', fingerprint: app?.fingerprint || '—', ...appStatus }, bridge: { state: bridge.state, port: bridge.port, version: bridge.snapshot?.version },
+          ...(local && session.local ? { devices: auth.listDevices() } : {}),
           passwordConfigured: Boolean(auth.settings.password), local: local && session.local, lan, networkChanging, networkError, port: server.address().port,
           addresses, diagnostics: bridge.diagnostics,
           performance: [...clients.values()].filter(client => local && session.local || client.sessionId === session.id).map(client => ({ transport: client.socket ? 'websocket' : 'http', pending: client.pending, ...client.metrics })) });
       }
-      if (url.pathname === '/api/connect' && req.method === 'POST') { await connect(); return json(res, { state: bridge.state }); }
+      if (url.pathname === '/api/connect' && req.method === 'POST') { await connect(true); return json(res, { state: bridge.state }); }
       if (url.pathname === '/api/app/start' && req.method === 'POST') {
         if (!local || !session.local) return json(res, { error: '请在主电脑连接 Codex App。' }, 403);
-        await connect();
+        await connect(true);
+        if (!app || discoveryError) return json(res, { error: discoveryError || '正在检测 Codex App' }, 503);
+        if (mismatch()) return json(res, { error: '运行中的 App 和界面版本不同，请完成更新后重新检测。' }, 409);
         if (bridge.state === 'ready') return json(res, { state: 'ready' });
         const result = await lifecycle.start();
         json(res, result);
-        if (result.state === 'starting') setTimeout(() => void connect().catch(error => bridge.log('error', error.message)), 1200);
+        if (result.state === 'starting') setTimeout(retry, 1200).unref();
         return;
+      }
+      if (url.pathname === '/api/logout' && req.method === 'POST') {
+        auth.logout(session); expireClients();
+        res.setHeader('Set-Cookie', auth.cookie(null)); return json(res, { ok: true });
+      }
+      if (url.pathname === '/api/devices/revoke' && req.method === 'POST') {
+        if (!local || !session.local) return json(res, { error: '请在主电脑管理设备访问。' }, 403);
+        const { id, all } = await readJson(req);
+        if (all === true && id === undefined) auth.revoke();
+        else if (all === undefined && typeof id === 'string' && auth.devices.some(device => device.id === id)) auth.revoke(id);
+        else return json(res, { error: '请重新选择设备。' }, 400);
+        expireClients(); return json(res, { ok: true });
       }
       if (url.pathname === '/api/password' && req.method === 'POST') {
         if (!local || !session.local) return json(res, { error: '请在主电脑设置密码' }, 403);
-        auth.setPassword((await readJson(req)).password); return json(res, { ok: true });
+        auth.setPassword((await readJson(req)).password); expireClients(); return json(res, { ok: true });
       }
       if (url.pathname === '/api/network' && req.method === 'POST') {
         if (!local || !session.local) return json(res, { error: '请在主电脑管理设备访问。' }, 403);
@@ -279,6 +349,11 @@ export async function startGateway(options = {}) {
           ...(value.encoding !== 'identity' ? { 'Content-Encoding': value.encoding } : {}) });
         return res.end(value.data);
       }
+      if (url.pathname === '/api/client-status' && req.method === 'GET') {
+        const client = clients.get(url.searchParams.get('clientId'));
+        const live = client?.sessionId === session.id && Boolean(client.socket || client.response) && bridge.state === 'ready';
+        return json(res, { live });
+      }
       if (url.pathname === '/api/client-close' && req.method === 'POST') {
         const body = await readJson(req); requireClient(body.clientId, session);
         dispose(body.clientId); return json(res, { ok: true });
@@ -290,11 +365,15 @@ export async function startGateway(options = {}) {
         const directory = path.join(dataRoot, 'attachments', client.id);
         fs.mkdirSync(directory, { recursive: true });
         const file = path.join(directory, `${crypto.randomUUID()}-${name}`);
-        const data = await readBody(req, 100 * 1024 * 1024); fs.writeFileSync(file, data);
+        const data = await readBody(req, 100 * 1024 * 1024);
+        if (!auth.sessions.has(session.id)) return json(res, { error: '请先连接本设备' }, 401);
+        await fs.promises.writeFile(file, data, { flag: 'wx' });
         return json(res, { path: file, name, bytes: data.length });
       }
+      // Dynamic imports in split builds also request absolute URLs.
+      if (req.method === 'GET' && /^\/(?:assets|images|_octane)\//.test(url.pathname)) url.pathname = '/codex' + url.pathname;
       if (url.pathname.startsWith('/codex/')) {
-        if (bridge.state !== 'ready') { res.writeHead(302, { Location: '/' }); return res.end(); }
+        if (!archive || discoveryError || bridge.state !== 'ready') { res.writeHead(302, { Location: '/' }); return res.end(); }
         if (bridge.snapshot.version && bridge.snapshot.version !== app.version) return json(res, { error: `运行中的 App (${bridge.snapshot.version}) 与界面资源 (${app.version}) 版本不同。请完成 App 更新后重连。` }, 409);
         let relative = decodeURIComponent(url.pathname.slice('/codex/'.length)) || 'index.html';
         const versioned = /^_v\/([^/]+)\/(.*)$/.exec(relative);
@@ -305,24 +384,26 @@ export async function startGateway(options = {}) {
           if (cachePath) relative = cachePath[2] || 'index.html';
         }
         if (relative.includes('\\') || relative.split('/').some(p => p === '..' || p === '.')) return json(res, { error: 'Unsafe resource path' }, 403);
+        const reader = archive, current = app;
         const entry = `webview/${relative}`;
-        if (!archive.entry(entry)) return json(res, { error: '资源不存在' }, 404);
+        if (!reader.entry(entry)) return json(res, { error: '资源不存在' }, 404);
         if (relative.endsWith('.html')) {
-          let data = await archive.readAsync(entry);
+          const source = await reader.readAsync(entry);
+          if (archive !== reader || !auth.sessions.has(session.id)) return json(res, { error: '网页连接已失效，请刷新。' }, 409);
           const id = crypto.randomUUID();
           const client = { id, sessionId: session.id, response: null, pending: 0, pendingBytes: 0, portQueues: new Map(), metrics: { requests: 0, lastQueueMs: 0, lastBridgeMs: 0, lastBrowserQueueMs: 0 }, timer: setTimeout(() => dispose(id), 60000) }; clients.set(id, client);
-          const snapshot = await bridge.request('bootstrap');
-          const config = JSON.stringify({ clientId: id, csrf: session.csrf, snapshot, appVersion: app.version }).replaceAll('<', '\\u003c');
-          let html = data.toString('utf8').replace(/<meta\b[^>]*http-equiv=["']Content-Security-Policy["'][^>]*>/gi, '');
-          html = html.replace('<head>', `<head><base href="/codex/_v/${encodeURIComponent(app.fingerprint)}/_cache/${cacheVersion}/"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><script>window.__C2W_CONFIG__=${config};</script><script src="/bridge.js?v=${version}&c=${cacheVersion}"></script><link rel="stylesheet" href="/mobile.css?v=${version}&c=${cacheVersion}">`);
-          data = Buffer.from(html);
+          let snapshot;
+          try { snapshot = await bridge.request('bootstrap'); }
+          catch (error) { dispose(id); throw error; }
+          if (archive !== reader || !clients.has(id)) { dispose(id); return json(res, { error: '网页连接已失效，请刷新。' }, 409); }
+          const data = workspaceHtml(source, { clientId: id, csrf: session.csrf, snapshot, app: current, version, cacheVersion });
           const value = await pack(data, contentEncoding(req.headers['accept-encoding']));
           res.writeHead(200, { 'Content-Type': mime['.html'], 'Cache-Control': 'no-store', 'Content-Length': value.data.length,
             Vary: 'Accept-Encoding', ...(value.encoding !== 'identity' ? { 'Content-Encoding': value.encoding } : {}) });
           return res.end(value.data);
         }
         const encoding = contentEncoding(req.headers['accept-encoding'], /\.(?:js|css|svg|json|wasm)$/.test(relative));
-        const value = await assets.get(`${app.fingerprint}:${entry}`, () => archive.readAsync(entry), encoding);
+        const value = await assets.get(`${current.fingerprint}:${entry}`, () => readWebAsset(reader, entry), encoding);
         return sendResource(req, res, value, mime[path.extname(relative)] || 'application/octet-stream', versioned ? 'private, max-age=31536000, immutable' : 'private, no-cache');
       }
       return json(res, { error: 'Not found' }, 404);
@@ -361,17 +442,32 @@ export async function startGateway(options = {}) {
       peer.send({ type: 'connected' });
     } catch { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); }
   });
-  const heartbeat = setInterval(() => { for (const client of clients.values()) if (client.response && !client.response.destroyed) (client.stream || client.response).write(': heartbeat\n\n'); }, 15000);
-  const reconnect = setInterval(() => { if (['disconnected', 'needs-setup'].includes(bridge.state)) void connect().catch(error => bridge.log('error', error.message)); }, 10000);
   server.requestTimeout = 120000;
   server.keepAliveTimeout = 65000;
-  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, listenHost, resolve); });
-  fs.mkdirSync(path.dirname(metadataFile), { recursive: true });
-  gatewayMetadata = { pid: process.pid, port: server.address().port, startedAt: new Date().toISOString(), cacheVersion };
-  fs.writeFileSync(metadataFile, JSON.stringify(gatewayMetadata));
-  void warmAssets();
-  void connect().catch(error => bridge.log('error', error.message));
+  try {
+    fs.mkdirSync(path.dirname(metadataFile), { recursive: true });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, listenHost, () => { server.removeListener('error', reject); resolve(); });
+    });
+    gatewayMetadata = { pid: process.pid, port: server.address().port, startedAt: new Date().toISOString(), cacheVersion };
+    fs.writeFileSync(metadataFile, JSON.stringify(gatewayMetadata));
+  } catch (error) {
+    if (server.listening) server.close();
+    archive?.close();
+    throw error;
+  }
+  const heartbeat = setInterval(() => {
+    expireClients();
+    for (const client of clients.values()) {
+      if (client.response && !client.response.destroyed) (client.stream || client.response).write(': heartbeat\n\n');
+    }
+  }, 15000);
+  const reconnect = setInterval(() => { if (!discoveryError && bridge.state !== 'ready') retry(); }, 10000);
+  if (archive) void warmAssets();
+  retry();
   async function changeNetwork(enabled) {
+    if (stopping) return;
     const boundPort = server.address().port;
     const previous = lan;
     for (const id of [...clients.keys()]) dispose(id);
@@ -384,8 +480,9 @@ export async function startGateway(options = {}) {
     });
     try {
       await listen(enabled ? '::' : '127.0.0.1');
-      lan = enabled; auth.setLan(enabled);
+      auth.setLan(enabled); lan = enabled; expireClients();
     } catch (error) {
+      if (server.listening) await new Promise(resolve => server.close(resolve));
       networkError = `设备访问切换失败：${error.message}`;
       bridge.log('error', networkError);
       await listen(previous ? '::' : '127.0.0.1').catch(error => bridge.log('error', error.message));
@@ -393,11 +490,11 @@ export async function startGateway(options = {}) {
   }
   async function stop() {
     if (stopping) return; stopping = true;
-    clearInterval(heartbeat); clearInterval(reconnect);
+    scanning.abort(); clearInterval(heartbeat); clearInterval(reconnect);
     for (const id of [...clients.keys()]) dispose(id);
     await bridge.stop();
-    server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); archive.close();
+    server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); archive?.close();
     options.onStop?.();
   }
-  return { server, bridge, app, auth, stop, address: `http://127.0.0.1:${server.address().port}` };
+  return { server, bridge, get app() { return app; }, auth, stop, address: `http://127.0.0.1:${server.address().port}` };
 }

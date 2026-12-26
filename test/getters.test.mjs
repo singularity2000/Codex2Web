@@ -27,3 +27,19 @@ test('bootstrap snapshots only explicitly stable zero-argument getters and leave
   assert.equal(await context.__codex2webAgent.call('fixture', 'getLiveCounter', []), 43);
   assert.equal(await context.__codex2webAgent.call('fixture', 'isNewFeatureEnabled', []), true);
 });
+
+test('new preload properties provide the App version and display metadata without copying unrelated fields', () => {
+  const electronBridge = {
+    sentryInitOptions: { appVersion: '26.12', buildNumber: 123 }, buildFlavor: 'stable',
+    desktopUserAgent: 'Codex Desktop/26.12 (Windows)', initialDisplays: [{ id: 1 }],
+    initialReducedMotionPreference: 'off', usesStagingWidgetSandbox: false, privateData: 'not forwarded',
+  };
+  const context = vm.createContext({ electronBridge, __codex2webTransport() {}, addEventListener() {}, removeEventListener() {} });
+  const source = fs.readFileSync(new URL('../src/renderer-agent.js', import.meta.url), 'utf8');
+  const snapshot = decode(vm.runInContext(source, context));
+  assert.equal(snapshot.version, '26.12');
+  assert.equal(snapshot.flavor, 'stable');
+  assert.equal(snapshot.display.initialDisplays[0].id, 1);
+  assert.equal(snapshot.display.usesStagingWidgetSandbox, false);
+  assert.equal(JSON.stringify(snapshot).includes('not forwarded'), false);
+});

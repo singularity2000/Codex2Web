@@ -16,6 +16,12 @@
     'getElectronVersion', 'getNodeVersion', 'getDesktopUserAgent', 'getBuildFlavor', 'getAppSessionId',
     'isWindows', 'isMac', 'isLinux', 'isIntelMacBuild', 'isPackaged'];
   const ports = new Map();
+  const connectTypes = {
+    host: 'connect-app-host',
+    worker: 'codex_desktop:connect-app-data-worker',
+    manager: 'codex_desktop:connect-app-server-manager',
+  };
+  const connections = new Set(Object.values(connectTypes));
   const gitRequests = new Map();
   const shared = {};
   let stopped = false;
@@ -70,7 +76,7 @@
     if (event.source !== globalThis && !fromPreload || !event.data || typeof event.data !== 'object') return;
     const data = event.data;
     if (data.type === 'remote-hosted-pip-video-frame') return;
-    if (data.type === 'connect-app-host') return;
+    if (connections.has(data.type)) return;
     if (data.type === 'codex_desktop:git-worker-port') {
       const owner = gitRequests.get(data.requestId);
       if (!owner) return;
@@ -92,11 +98,28 @@
       try { return encode(await bridge[method](...input)); }
       catch (error) { if (method === 'connectGitWorker') gitRequests.delete(input[0]); throw error; }
     },
-    connect(clientId, portId) {
-      const { port1, port2 } = new MessageChannel();
-      register(port2, clientId, portId);
-      globalThis.postMessage({ type: 'connect-app-host', port: port1 }, globalThis.location.origin, [port1]);
-      return true;
+    connect(clientId, portId, { kind = 'host', second, hostId, generation } = {}) {
+      if (!Object.hasOwn(connectTypes, kind)) throw new Error('Unsupported connection');
+      const ids = [portId];
+      if (kind === 'worker') ids.push(second);
+      if (ids.some(id => !id || ports.has(id)) || new Set(ids).size !== ids.length) throw new Error('Invalid MessagePort');
+      const transfer = [];
+      try {
+        for (const id of ids) {
+          const { port1, port2 } = new MessageChannel();
+          register(port2, clientId, id);
+          transfer.push(port1);
+        }
+        const message = { type: connectTypes[kind] };
+        if (kind === 'host') message.port = transfer[0];
+        if (kind === 'manager') Object.assign(message, { hostId, generation });
+        globalThis.postMessage(message, { targetOrigin: globalThis.location.origin, transfer });
+        return true;
+      } catch (error) {
+        for (const id of ids) agent.closePort(clientId, id);
+        for (const port of transfer) port.close();
+        throw error;
+      }
     },
     send(clientId, portId, data) {
       const entry = ports.get(portId);
@@ -119,7 +142,14 @@
     closeClient,
     bootstrap() {
       const read = (name, fallback) => { try { return bridge[name]?.() ?? fallback; } catch { return fallback; } };
-      const sentry = read('getSentryInitOptions', {});
+      // Newer preloads expose bootstrap values as properties, earlier ones as getters.
+      // Only copy documented display/build fields. Never enumerate unrelated values.
+      const sentry = bridge.sentryInitOptions ?? read('getSentryInitOptions', {});
+      const desktopUserAgent = bridge.desktopUserAgent ?? read('getDesktopUserAgent', '');
+      const display = {};
+      for (const key of ['initialDisplays', 'initialReducedMotionPreference', 'initialOpaqueWindowSurfaceEnabled', 'usesStagingWidgetSandbox', 'intelMacBuild']) {
+        if (Object.hasOwn(bridge, key) && typeof bridge[key] !== 'function') display[key] = bridge[key];
+      }
       const getterValues = {};
       for (const name of staticGetters) {
         if (!synchronousGetters.includes(name) || bridge[name].length !== 0) continue;
@@ -130,8 +160,8 @@
         } catch { /* Preserve the native fallback for getters that throw. */ }
       }
       return encode({
-        version: sentry.appVersion || /Codex Desktop\/([^ ]+)/.exec(read('getDesktopUserAgent', ''))?.[1],
-        methods: [...nativeMethods], synchronousGetters, getterValues, sentry, flavor: read('getBuildFlavor', 'prod'),
+        version: sentry.appVersion || /Codex Desktop\/([^ ]+)/.exec(desktopUserAgent)?.[1] || getterValues.getAppVersion,
+        methods: [...nativeMethods], synchronousGetters, getterValues, sentry, desktopUserAgent, display, flavor: bridge.buildFlavor ?? read('getBuildFlavor', 'prod'),
         theme: read('getSystemThemeVariant', 'light'), sidebar: read('getInitialSidebarBootstrap', null),
         sessionId: read('getAppSessionId', ''), shared,
       });

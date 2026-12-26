@@ -29,3 +29,6 @@ jobs:
       - name: Browser bridge checks with an installed browser
         if: runner.os == 'Windows'
         run: npm run test:browser
+      - name: Independent gateway startup and shutdown
+        if: runner.os == 'Windows'
+        run: npm run test:windows

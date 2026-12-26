@@ -52,16 +52,16 @@ export class StorageInventory {
   async snapshot(force = false) {
     if (force) this.invalidate();
     const archive = this.archive();
-    if (this.archiveFile !== archive.file) { this.archiveFile = archive.file; this.invalidate(); }
+    if (this.archiveFile !== archive?.file) { this.archiveFile = archive?.file; this.invalidate(); }
     if (!this.disk || Date.now() >= this.expires) {
       if (!this.pending) {
         const epoch = this.epoch;
         this.pending = (async () => {
           const runtime = await directoryInfo(this.dataRoot, [this.settingsFile, this.metadataFile]);
           const settings = await fileInfo(this.settingsFile), metadata = await fileInfo(this.metadataFile);
-          const source = await fileInfo(archive.file), web = await directoryInfo(this.webRoot);
+          const source = archive ? await fileInfo(archive.file) : { exists: false, path: null, bytes: null }, web = await directoryInfo(this.webRoot);
           let interfaceBytes = 0, interfaceFiles = 0, unpackedBytes = 0, unpackedFiles = 0;
-          for (const name of archive.list('webview/')) {
+          for (const name of archive?.list('webview/') || []) {
             const entry = archive.entry(name);
             if (Number.isSafeInteger(entry.size) && entry.size >= 0) {
               interfaceBytes += entry.size; interfaceFiles++;

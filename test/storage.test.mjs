@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { PROJECT_ROOT } from '../src/paths.mjs';
+import { temporary } from './helpers/temporary.mjs';
 import { AsarReader } from '../src/asar.mjs';
 import { ResourceCache } from '../src/assets.mjs';
 import { StorageInventory, directoryInfo } from '../src/storage.mjs';
@@ -12,12 +12,6 @@ import { startGateway } from '../src/server.mjs';
 import { writeAsar } from './helpers/asar-fixture.mjs';
 import { connectSocket } from './helpers/socket-client.mjs';
 
-function temporary(t) {
-  const work = path.join(PROJECT_ROOT, 'work'); fs.mkdirSync(work, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(work, 'storage-'));
-  t.after(() => { if (!fs.realpathSync(dir).startsWith(fs.realpathSync(work) + path.sep)) throw new Error('Unsafe cleanup'); fs.rmSync(dir, { recursive: true, force: true }); });
-  return dir;
-}
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(fn) { for (let i = 0; i < 100; i++) { const value = fn(); if (value) return value; await wait(10); } throw new Error('Condition timed out'); }
 

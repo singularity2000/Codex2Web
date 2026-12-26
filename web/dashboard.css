@@ -214,3 +214,10 @@ dialog::backdrop { background: #172a2266; backdrop-filter: blur(2px); }
   .diagnostics-toolbar .system-info { flex-basis: 100%; order: 1; }
 }
 :root[data-theme="dark"] .stop-button:hover { background: #603a2d; color: #fff; border-color: #ba7f69; }
+
+#devices { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 12px; }
+#devices summary { font-size: 14px; font-weight: 600; cursor: pointer; }
+#device-list { max-height: 190px; overflow: auto; }
+.device-row { display: flex; gap: 10px; align-items: center; border-bottom: 1px solid var(--border); font-size: 13px; }
+.device-row span { flex: 1; overflow-wrap: anywhere; }
+.login #device-name { box-sizing: border-box; width: 100%; background: var(--soft); color: inherit; border: 1px solid var(--border); border-radius: 8px; padding: 10px; font: inherit; }

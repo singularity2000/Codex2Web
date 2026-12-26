@@ -1,13 +1,32 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Codex2Web · 连接</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><script src="/i18n.js"></script><script src="/theme.js"></script><link rel="stylesheet" href="/dashboard.css"></head>
-<body><main class="login"><header class="heading"><h1>Codex2Web</h1></header><section class="card"><h2>连接主电脑</h2><p>输入在主电脑设置的访问密码。</p><form id="login-form"><label for="password">访问密码</label><input id="password" type="password" autocomplete="current-password" required autofocus><button class="primary" type="submit">连接</button><p id="error" role="alert" hidden></p></form></section></main>
+<body><main class="login">
+  <header class="heading"><h1>Codex2Web</h1></header>
+  <section class="card">
+    <h2>连接主电脑</h2><p>输入在主电脑设置的访问密码。</p>
+    <form id="login-form">
+      <label for="password">访问密码</label>
+      <input id="password" type="password" autocomplete="current-password" required autofocus>
+      <label class="network-consent"><input id="remember" type="checkbox"><span>在这台设备上记住登录 30 天</span></label>
+      <div id="device-fields" hidden>
+        <label for="device-name">设备名称（可选）</label>
+        <input id="device-name" type="text" maxlength="48" placeholder="例如，我的手机" autocomplete="off">
+        <p class="hint">仅在私人设备上勾选。HTTP 未加密，请只使用可信网络或 VPN。</p>
+      </div>
+      <button class="primary" type="submit">连接</button><p id="error" role="alert" hidden></p>
+    </form>
+  </section>
+</main>
 <script>
 const form = document.querySelector('form');
+const remember = document.querySelector('#remember');
+const update = () => { document.querySelector('#device-fields').hidden = !remember.checked; };
+remember.onchange = update; window.addEventListener('pageshow', update);
 form.addEventListener('submit', async event => {
   event.preventDefault(); const button = form.querySelector('button'); const error = document.querySelector('#error');
   button.disabled = true; button.textContent = '连接中…'; error.hidden = true;
   try {
-    const response = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: document.querySelector('input').value }) });
+    const response = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: document.querySelector('#password').value, remember: remember.checked, deviceName: document.querySelector('#device-name').value }) });
     const result = await response.json();
     if (response.ok) { location.reload(); return; }
     error.textContent = result.error || '连接失败，请重试。'; error.hidden = false;

@@ -9,8 +9,9 @@ import { Auth } from '../src/auth.mjs';
 import { writeAsar } from './helpers/asar-fixture.mjs';
 import { startGateway } from '../src/server.mjs';
 import { PROJECT_ROOT } from '../src/paths.mjs';
+import { temporary, removeTemporary } from './helpers/temporary.mjs';
 
-const executable = path.resolve(PROJECT_ROOT, 'work', 'fake-app', 'ChatGPT.exe');
+const executable = path.resolve('fake-app', 'ChatGPT.exe');
 test('Windows process query treats an exited App as an empty list and permits launch', { skip: process.platform !== 'win32' }, async () => {
   let launches = 0;
   const listRunning = () => runningProcesses({ names: ['Codex2Web_NoSuchProcess_Regression'] });
@@ -88,8 +89,7 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(fn) { for (let i = 0; i < 50; i++) { try { if (await fn()) return; } catch {} await pause(50); } throw new Error('Network change timed out'); }
 
 test('one interface manages App launch, guarded LAN switching and persistent settings', async t => {
-  const work = path.join(PROJECT_ROOT, 'work'); fs.mkdirSync(work, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(work, 'launcher-'));
+  const dir = temporary(null, 'launcher');
   const asarPath = path.join(dir, 'app.asar');
   writeAsar(asarPath, { 'webview/index.html': '<html><head></head><body>fixture</body></html>' });
   const settingsFile = path.join(dir, 'settings.json');
@@ -103,8 +103,7 @@ test('one interface manages App launch, guarded LAN switching and persistent set
   let gateway = await startGateway({ ...options, bridge: new MockBridge() });
   t.after(async () => {
     await gateway.stop();
-    if (!fs.realpathSync(dir).startsWith(fs.realpathSync(work) + path.sep)) throw new Error('Unsafe cleanup');
-    fs.rmSync(dir, { recursive: true, force: true });
+    await removeTemporary(dir);
   });
   const expiredPage = await fetch(`${gateway.address}/codex/index.html`, { headers: { cookie: 'c2w_session=expired-fixture' }, redirect: 'manual' });
   assert.equal(expiredPage.status, 302);
@@ -140,7 +139,7 @@ test('one interface manages App launch, guarded LAN switching and persistent set
   assert.equal((await post('/api/network', { enabled: true })).status, 400);
   assert.equal((await post('/api/network', { enabled: true, authorized: 'true' })).status, 400);
   assert.equal((await status()).lan, false);
-  assert.equal((await post('/api/network', { enabled: true, authorized: true }, remoteCredentials)).status, 403);
+  assert.equal((await post('/api/network', { enabled: true, authorized: true }, remoteCredentials)).status, 401, 'setting a password revokes prior remote sessions');
   assert.equal((await post('/api/network', { enabled: true, authorized: true })).status, 202);
   await until(async () => (await status()).lan === true);
   assert.equal(gateway.server.address().address, '::');
@@ -175,4 +174,34 @@ test('one interface manages App launch, guarded LAN switching and persistent set
   session = await owner();
   assert.equal((await status()).lan, false, 'saved sharing or --lan cannot expose the gateway without a password');
   assert.equal(gateway.server.address().address, '127.0.0.1');
+});
+
+test('a slow or failed installation check does not block diagnostics and can be retried', async t => {
+  const dir = temporary(null, 'retry');
+  const asarPath = path.join(dir, 'ui.asar');
+  writeAsar(asarPath, { 'webview/index.html': '<html><head></head></html>' });
+  const bridge = new MockBridge();
+  let rejectScan, count = 0;
+  const discover = () => ++count === 1 ? new Promise((_, reject) => { rejectScan = reject; }) :
+    { asarPath, fingerprint: 'recovered', version: '2', running: false };
+  const gateway = await startGateway({ dataRoot: dir, port: 0, bridge, discover });
+  t.after(async () => { await gateway.stop(); await removeTemporary(dir); });
+  const root = await fetch(gateway.address);
+  const headers = { cookie: root.headers.get('set-cookie').split(';')[0] };
+  const get = async route => (await fetch(gateway.address + route, { headers, signal: AbortSignal.timeout(2000) })).json();
+  assert.equal((await get('/api/health')).application, 'codex2web');
+  const first = await get('/api/status');
+  assert.equal(first.app.checking, true);
+  assert.equal((await get('/api/storage')).source.exists, false);
+  assert.equal((await fetch(gateway.address + '/favicon.svg')).status, 200);
+  rejectScan(new Error('missing fixture'));
+  assert.equal((await get('/api/status')).app.error, 'missing fixture');
+  assert.equal((await fetch(gateway.address + '/codex/', { headers, redirect: 'manual' })).status, 302);
+  const retry = () => fetch(gateway.address + '/api/connect', { method: 'POST', headers: { ...headers, 'X-C2W-CSRF': first.csrf } });
+  await retry();
+  assert.equal((await get('/api/status')).app.version, '2');
+  assert.equal((await get('/api/storage')).source.path, asarPath);
+  bridge.state = 'ready'; bridge.snapshot = { version: '1' };
+  assert.match((await get('/api/status')).app.error, /版本不同/);
+  assert.equal((await fetch(gateway.address + '/codex/', { headers })).status, 409);
 });

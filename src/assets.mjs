@@ -64,3 +64,28 @@ export function sendResource(req, res, value, type, cacheControl = 'private, max
   if (matches.includes('*') || matches.includes(value.etag)) { res.writeHead(304, headers); res.end(); return; }
   res.writeHead(200, { ...headers, 'Content-Length': value.data.length }); res.end(value.data);
 }
+
+// Generate a fresh bootstrap for every tab. Keep configuration data out of
+// replacement strings: values containing $&, $' or $` must remain literal.
+export function workspaceHtml(data, { clientId, csrf, snapshot, app, version, cacheVersion }) {
+  const config = JSON.stringify({ clientId, csrf, snapshot, appVersion: app.version }).replaceAll('<', '\\u003c');
+  const fingerprint = encodeURIComponent(app.fingerprint);
+  const revision = `v=${version}&c=${cacheVersion}`;
+  const bootstrap = [
+    '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
+    '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">',
+    `<base href="/codex/_v/${fingerprint}/_cache/${cacheVersion}/">`,
+    '<link rel="icon" type="image/svg+xml" href="/favicon.svg">',
+    `<script>window.__C2W_CONFIG__=${config};</script>`,
+    `<script src="/recovery.js?${revision}"></script>`,
+    `<script src="/mobile.js?${revision}"></script>`,
+    `<script src="/bridge.js?${revision}&app=${fingerprint}"></script>`,
+    `<link rel="stylesheet" href="/mobile.css?${revision}">`,
+  ].join('');
+  const html = data.toString('utf8')
+    .replace(/<meta\b[^>]*http-equiv=["']Content-Security-Policy["'][^>]*>/gi, '')
+    .replace(/<meta\b[^>]*name=["']viewport["'][^>]*>/gi, '')
+    .replace(/<base\b[^>]*>/gi, '')
+    .replace(/(<(?:script|link|img)\b[^>]*?\s(?:src|href)\s*=\s*["'])\/(?=(?:assets|images|_octane)\/)/gi, '$1');
+  return Buffer.from(html.replace(/<head\b[^>]*>/i, head => head + bootstrap));
+}

@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { activatePackage } from './windows-app.mjs';
 
 const run = promisify(execFile);
 export async function runningProcesses({ names = ['ChatGPT', 'Codex'], execute = run, platform = process.platform } = {}) {
@@ -32,16 +33,17 @@ async function launchDetached(executable, args) {
 }
 
 export class AppLifecycle {
-  constructor(getApp, { debugPort = 9222, listRunning = runningProcesses, launch = launchDetached } = {}) {
+  constructor(getApp, { debugPort = 9222, listRunning = runningProcesses, launch = launchDetached, activate = activatePackage } = {}) {
     this.getApp = getApp;
     this.debugPort = debugPort;
     this.listRunning = listRunning;
     this.launch = launch;
+    this.activate = activate;
   }
   async status(force = false) {
     if (!force && this.cached && Date.now() - this.checkedAt < 5000) return this.cached;
     const app = this.getApp();
-    if (!app.executable) return { running: false, available: false, starting: false };
+    if (!app?.executable) return { running: false, available: false, starting: false };
     const directory = path.dirname(app.executable).toLowerCase();
     const running = (await this.listRunning()).some(p => p.Path && path.dirname(p.Path).toLowerCase() === directory);
     this.checkedAt = Date.now();
@@ -54,14 +56,29 @@ export class AppLifecycle {
     return this.starting;
   }
   async startSafely() {
+    const app = this.getApp();
     const status = await this.status(true);
     if (Date.now() - (this.launchedAt || 0) < 20000) return { state: 'starting', message: 'Codex App 正在启动，请稍候，无需重复点击。' };
     if (status.running) return { state: 'needs-close', message: 'Codex App 仍在运行。任务结束后完全退出 App，再点“启动并连接”。' };
     if (!status.available) throw new Error('找不到已安装的 Codex App。');
-    const pid = await this.launch(this.getApp().executable, [
+    if (this.getApp()?.executable !== app.executable) throw new Error('Codex 安装已变化，请重新检测。');
+    const pid = await this.launchApp(app, [
       '--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${this.debugPort}`,
     ]);
     this.launchedAt = Date.now();
     return { state: 'starting', pid, message: '正在启动 Codex App…' };
+  }
+  async launchApp({ executable, launchTarget }, args) {
+    if (!launchTarget || launchTarget.kind === 'executable') return this.launch(executable, args);
+    if (!launchTarget.appId) throw new Error('无法确认 Codex 的 Windows 应用注册信息，请检查安装状态后重新检测。');
+    if (launchTarget.alias) {
+      try { return await this.launch(launchTarget.alias, args); }
+      catch (error) {
+        // Retry only if Windows rejected the alias before creating a process.
+        if (!['ENOENT', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+      }
+    }
+    try { return await this.activate(launchTarget.appId, args); }
+    catch (cause) { throw new Error('Windows 未能激活 Codex，请检查应用执行别名或修复应用注册后重试。', { cause }); }
   }
 }

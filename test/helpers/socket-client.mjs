@@ -26,6 +26,7 @@ export function connectSocket(address, headers = {}) {
           for (const value of Array.isArray(parsed) ? parsed : [parsed]) { client.messages.push(value); client.emit('message', value); }
         }
       };
+      socket.once('close', () => client.emit('close'));
       socket.on('data', read); socket.on('error', () => {});
       client.send = value => {
         const raw = Buffer.from(JSON.stringify(value)), key = crypto.randomBytes(4);

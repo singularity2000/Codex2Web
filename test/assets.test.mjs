@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
-import { ResourceCache, contentEncoding, pack, sendResource } from '../src/assets.mjs';
+import { ResourceCache, contentEncoding, pack, sendResource, workspaceHtml } from '../src/assets.mjs';
 
 test('static resource compression coalesces reads and keeps representation-specific validators', async () => {
   const raw = Buffer.from('const useful = "repeated interface resource";\n'.repeat(400));
@@ -51,4 +51,13 @@ test('encoding negotiation honours explicit exclusions and ephemeral payloads ar
   const b = await pack(Buffer.from('private session B'), 'gzip');
   assert.notEqual(a.etag, b.etag);
   assert.equal(gunzipSync(b.data).toString(), 'private session B');
+});
+
+test('bootstrap preserves replacement metacharacters and installs exactly one versioned base and viewport', () => {
+  const snapshot = { label: "$& $' $` </script>" };
+  const page = workspaceHtml(Buffer.from('<html><head lang="en"><base href="/"><meta name="viewport" content="old"></head></html>'),
+    { snapshot, app: { version: 'fixture', fingerprint: 'rev' }, version: '1', cacheVersion: '2' }).toString();
+  assert.equal(page.match(/<base /g).length, 1);
+  assert.equal(page.match(/name="viewport"/g).length, 1);
+  assert.deepEqual(JSON.parse(/window\.__C2W_CONFIG__=(.*?);<\/script>/.exec(page)[1]).snapshot, snapshot);
 });

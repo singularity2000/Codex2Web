@@ -9,9 +9,9 @@ import { DesktopBridge } from '../../src/desktop-bridge.mjs';
 import { CdpClient } from '../../src/cdp.mjs';
 import { writeAsar } from '../helpers/asar-fixture.mjs';
 import { startGateway } from '../../src/server.mjs';
-import { PROJECT_ROOT } from '../../src/paths.mjs';
+import { temporary, removeTemporary, tempRoot } from '../helpers/temporary.mjs';
 import { AsarReader } from '../../src/asar.mjs';
-import { extractStartupIcon } from '../../src/icon.mjs';
+import { extractStartupIcon, fallbackIcon } from '../../src/icon.mjs';
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(fn, timeout = 15000) { const end = Date.now() + timeout; while (Date.now() < end) { try { const result = await fn(); if (result) return result; } catch {} await wait(100); } throw new Error('Condition timed out'); }
@@ -19,6 +19,15 @@ async function availablePort() { const server = net.createServer(); await new Pr
 
 const desktopHtml = `<!doctype html><title>fixture-app</title><script>
 window.received=[];window.liveCounter=42;
+addEventListener('message', event => {
+  const { type, hostId, generation } = event.data || {};
+  if (type === 'codex_desktop:connect-app-data-worker' && event.ports.length === 2) {
+    event.ports.forEach((port, i) => { port.onmessage = message => port.postMessage([i, message.data]); });
+  }
+  if (type === 'codex_desktop:connect-app-server-manager' && event.ports.length === 1) {
+    event.ports[0].onmessage = message => event.ports[0].postMessage([hostId, generation, message.data]);
+  }
+});
 window.electronBridge={
 isNewFeatureEnabled:()=>false,getLiveCounter:()=>liveCounter,getPlatform:()=>'win32',
 getSentryInitOptions:()=>({appVersion:'fixture-1'}),getBuildFlavor:()=>'prod',getSystemThemeVariant:()=>'light',getAppSessionId:()=>'fixture-session',getInitialSidebarBootstrap:()=>null,getSharedObjectSnapshotValue:key=>key==='theme'?'light':undefined,
@@ -27,7 +36,7 @@ connectGitWorker:async requestId=>{const {port1,port2}=new MessageChannel();port
 };
 addEventListener('message',e=>{if(e.data?.type==='connect-app-host'){const p=e.data.port||e.ports[0];p.onmessage=e=>p.postMessage(e.data);p.start();p.postMessage({type:'host-ready'});}});
 </script>`;
-const webHtml = String.raw`<!doctype html><html><head><title>mapped-ui</title></head><body><button id="send">发送</button><pre id="output"></pre><script>
+const webHtml = String.raw`<!doctype html><html><head><title>mapped-ui</title></head><body><div data-composer-input><textarea id="draft"></textarea></div><button id="send">发送</button><pre id="output"></pre><script>
 window.probePort=async type=>{const id=crypto.randomUUID();return new Promise(async(resolve,reject)=>{
 const timer=setTimeout(()=>reject(Error('port timeout')),10000);
 const use=p=>{p.onmessage=e=>{if(e.data?.type==='host-ready')return;clearTimeout(timer);resolve({bytes:[...e.data.bytes],integer:String(e.data.integer)});p.close();};p.start();p.postMessage({bytes:new Uint8Array([1,2,255]),integer:777777777777777777n});};
@@ -38,6 +47,19 @@ const {port1,port2}=new MessageChannel();let ready=false,echo=false;const timer=
 port2.onmessage=e=>{if(e.data?.type==='host-ready')ready=true;if(e.data?.type==='startup-probe')echo=true;if(ready&&echo){clearTimeout(timer);port2.close();resolve({ready,echo});}};
 port2.start();window.postMessage({type:'connect-app-host',port:port1},location.origin,[port1]);port2.postMessage({type:'startup-probe'});
 });
+window.probeSplitPorts = async () => {
+  const roundtrip = async (type, count) => {
+    const channels = Array.from({ length: count }, () => new MessageChannel());
+    window.postMessage({ type, hostId: 'local', generation: 42 }, location.origin, channels.map(c => c.port2));
+    return Promise.all(channels.map(({ port1 }, i) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error('No reply from ' + type)), 5000);
+      port1.onmessage = event => { clearTimeout(timer); port1.close(); resolve(event.data); };
+      port1.postMessage('ping' + i);
+    })));
+  };
+  return [await roundtrip('codex_desktop:connect-app-data-worker', 2),
+    await roundtrip('codex_desktop:connect-app-server-manager', 1)];
+};
 window.probeBurst=count=>new Promise((resolve,reject)=>{
 const {port1,port2}=new MessageChannel();const values=[];let started;
 const timer=setTimeout(()=>reject(Error('burst timeout: '+document.querySelector('#codex2web-status')?.textContent)),10000);
@@ -70,8 +92,7 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
   // installed system browser in CI; do not install or use a user's profile.
   const chrome = (process.env.CI ? candidates.toReversed() : candidates).find(fs.existsSync);
   if (!chrome) { t.skip('No installed browser for protocol conformance test'); return; }
-  const work = path.join(PROJECT_ROOT, 'work'); fs.mkdirSync(work, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(work, 'integration-'));
+  const dir = temporary(null, 'integration');
   const fixture = http.createServer((_req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(desktopHtml); });
   await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
   const debugPort = await availablePort();
@@ -100,8 +121,7 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
     fixture.closeAllConnections(); await new Promise(resolve => fixture.close(resolve));
     if (browser.exitCode === null) await Promise.race([new Promise(resolve => browser.once('exit', resolve)), wait(3000)]);
     if (browser.exitCode === null) browser.kill();
-    if (!fs.realpathSync(dir).startsWith(fs.realpathSync(work) + path.sep)) throw new Error('Unsafe cleanup');
-    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    await removeTemporary(dir);
   });
   try {
   try {
@@ -125,8 +145,7 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
     const reader = new AsarReader(process.env.CODEX2WEB_UI_PREVIEW_APP_ASAR);
     try {
       const icon = extractStartupIcon(reader.read('webview/index.html').toString('utf8'));
-      if (!icon) throw new Error('Preview App startup icon is unavailable');
-      startupLogo = icon.toString().replace('<svg ', '<svg class="startup-loader__base" hidden ');
+      startupLogo = icon ? icon.toString().replace('<svg ', '<svg class="startup-loader__base" hidden ') : '';
     } finally { reader.close(); }
   }
   writeAsar(asarPath, { 'webview/index.html': webHtml.replace('</body>', `${startupLogo}</body>`), 'webview/assets/test.css': 'body{color:red}' });
@@ -143,7 +162,7 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
   assert.match(html, /rel="icon"[^>]*href="\/favicon.svg"/);
   const favicon = await fetch(`${gateway.address}/favicon.svg`);
   assert.equal(favicon.headers.get('content-type'), 'image/svg+xml');
-  assert.equal(await favicon.text(), extractStartupIcon(startupLogo).toString());
+  assert.equal(await favicon.text(), (extractStartupIcon(startupLogo) || fallbackIcon).toString());
   assert.equal(await (await fetch(`${gateway.address}/codex/assets/test.css`, { headers: { cookie } })).text(), 'body{color:red}');
   // Open a separate real browser page for the mapped UI; it is not the App target.
   const target = await bridge.client.command('Target.createTarget', { url: gateway.address });
@@ -199,6 +218,12 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
   await until(() => client.evaluate('document.querySelectorAll(".address-row").length===13'));
   assert.equal(await client.evaluate('(()=>{const list=document.querySelector(".address-list");list.scrollTop=100;window.addressProbe=list;render(current);return list===document.querySelector(".address-list")&&list.scrollTop===100})()'), true, 'status polling preserves address list and scroll position');
   await until(() => client.evaluate('document.querySelectorAll(".storage-item").length>=8'));
+  const remembered = gateway.auth.createSession(false, true, '测试手机');
+  await client.evaluate('status()');
+  await until(() => client.evaluate('document.querySelector(".device-row span")?.textContent==="测试手机"'));
+  await client.evaluate('document.querySelector("#devices").open=true;document.querySelector(".device-row button").click()');
+  await until(() => !gateway.auth.sessions.has(remembered.id));
+  await client.evaluate('document.querySelector("#devices").open=false');
   fs.mkdirSync(path.join(runtimeDir, 'attachments'), { recursive: true });
   const upload = path.join(runtimeDir, 'attachments', 'preview.txt'); fs.writeFileSync(upload, 'isolated preview upload');
   fs.writeFileSync(path.join(runtimeDir, 'gateway.log'), 'Fixture gateway connected.\n');
@@ -218,7 +243,7 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
   let previewDir;
   if (process.env.CODEX2WEB_UI_PREVIEW_DIR) {
     previewDir = path.resolve(process.env.CODEX2WEB_UI_PREVIEW_DIR);
-    const allowed = path.join(PROJECT_ROOT, 'outputs');
+    const allowed = path.join(tempRoot, 'codex2web-previews');
     if (previewDir !== allowed && !previewDir.startsWith(allowed + path.sep)) throw new Error('Unsafe preview directory');
     fs.mkdirSync(previewDir, { recursive: true });
   }
@@ -252,7 +277,7 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
       const metrics = await client.command('Page.getLayoutMetrics');
       const screenshot = await client.command('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true,
         clip: { x: 0, y: 0, width, height: Math.ceil(metrics.cssContentSize.height), scale: 1 } });
-      const file = path.join(previewDir, `launch-center-v0.2.0-${width === 1920 ? 'desktop' : 'mobile-dark'}.png`);
+      const file = path.join(previewDir, `launch-center-v${status.gatewayVersion}-${width === 1920 ? 'desktop' : 'mobile-dark'}.png`);
       fs.writeFileSync(file, Buffer.from(screenshot.data, 'base64'));
       console.log(`UI preview: ${file} (${fs.statSync(file).size} bytes)`);
     }
@@ -275,6 +300,9 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
   await until(() => client.evaluate('typeof window.probePort === "function"'));
   assert.equal(await client.evaluate('window.opener === null'), true);
   assert.equal(await client.evaluate('window.__C2W_METRICS__.transport'), 'websocket');
+  assert.equal(await client.evaluate('electronBridge.sentryInitOptions.appVersion'), 'fixture-1');
+  assert.equal(await client.evaluate('electronBridge.buildFlavor'), 'prod');
+  assert.equal(await client.evaluate('electronBridge.preloadStartedAtMs'), await client.evaluate('performance.timeOrigin'));
   const startupBurst = await client.evaluate('window.probeBurst(1200)');
   assert.deepEqual(startupBurst.values, Array.from({ length: 1200 }, (_, i) => i));
   const calls = await client.evaluate('window.probeCalls(1200)');
@@ -288,6 +316,8 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
   assert.deepEqual(await client.evaluate('window.probePort("git")'), { bytes: [1, 2, 255], integer: '777777777777777777' });
   assert.deepEqual(await client.evaluate('window.probePort("app-host")'), { bytes: [1, 2, 255], integer: '777777777777777777' });
   assert.deepEqual(await client.evaluate('window.probeAppHostStartup()'), { ready: true, echo: true });
+  const splitReplies = [[[0, 'ping0'], [1, 'ping1']], [['local', 42, 'ping0']]];
+  assert.deepEqual(await client.evaluate('window.probeSplitPorts()'), splitReplies);
   assert.equal(await client.evaluate('window.electronBridge.getSharedObjectSnapshotValue("theme")'), 'light');
   assert.equal(await client.evaluate('window.electronBridge.isNewFeatureEnabled() === false'), true);
   assert.equal(await client.evaluate('window.electronBridge.getLiveCounter()'), 42);
@@ -337,6 +367,7 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
   await client.command('Page.navigate', { url: `${remoteAddress}/codex/index.html` });
   await until(() => client.evaluate('typeof window.probeBurst==="function"&&window.__C2W_METRICS__?.transport==="http"'));
   const fallback = await client.evaluate('window.probeBurst(20)');
+  assert.deepEqual(await client.evaluate('window.probeSplitPorts()'), splitReplies);
   assert.deepEqual(fallback.values, pipelined.values);
   assert.ok(fallback.elapsed < 2500, `batched HTTP fallback took ${fallback.elapsed} ms`);
   const fallbackStartup = await client.evaluate('window.probeBurst(1200)');
@@ -350,6 +381,151 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
   assert.deepEqual(legacy.values, pipelined.values);
   assert.ok(legacy.elapsed > Math.max(pipelined.elapsed, fallback.elapsed) * 3, `serial HTTP ${legacy.elapsed} ms vs WebSocket ${pipelined.elapsed} / batched HTTP ${fallback.elapsed} ms`);
   console.log(`Simulated 200 ms RTT: 20 ordered messages WebSocket ${Math.round(pipelined.elapsed)} ms, batched HTTP fallback ${Math.round(fallback.elapsed)} ms, serial HTTP baseline ${Math.round(legacy.elapsed)} ms; 256 KB repeated payload ${uploadBytes} bytes upstream / ${compressedBytes} bytes downstream.`);
+  // A reset on SSE should preserve a real draft, even when the gateway is ready.
+  await client.command('Page.bringToFront');
+  await client.evaluate('document.querySelector("#draft").value="keep this draft"');
+  bridge.emit('reset');
+  await until(() => client.evaluate('Boolean(document.querySelector("#codex2web-status"))'));
+  await wait(1250);
+  assert.equal(await client.evaluate('document.querySelector("#draft").value'), 'keep this draft');
   await client.command('Page.removeScriptToEvaluateOnNewDocument', { identifier: fallbackScript.identifier });
+  const openFresh = async () => {
+    const before = await client.evaluate('performance.timeOrigin');
+    await client.command('Page.navigate', { url: gateway.address + '/codex/index.html' });
+    await until(() => client.evaluate('performance.timeOrigin!==' + before));
+    await until(() => client.evaluate('location.port==="' + gateway.server.address().port + '" && window.__C2W_METRICS__?.transport==="websocket" && document.readyState==="complete" && !document.querySelector("#codex2web-status")'));
+    await client.command('Page.bringToFront');
+    return client.evaluate('performance.timeOrigin');
+  };
+  await openFresh();
+  await client.command('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+  await client.command('Emulation.setDeviceMetricsOverride', { mobile: true, width: 390, height: 844, deviceScaleFactor: 1 });
+  await until(() => client.evaluate('document.documentElement.hasAttribute("data-c2w-phone")'));
+  await client.evaluate(`(() => {
+    const root = document.createElement('div'); root.id = 'root';
+    root.innerHTML = '<div data-app-shell-frame><header data-app-shell-titlebar data-app-shell-tab-row>Tabs</header><div data-app-shell-workspace-row><div data-app-shell-leading-sidebar><button data-thread-id="test">Thread</button></div><div data-app-shell-main-pane>Chat</div></div></div>';
+    document.body.append(root);
+    window.panel = document.querySelector('[data-app-shell-leading-sidebar]');
+    document.querySelector('#c2w-toolbar button').click();
+  })()`);
+  assert.equal(await client.evaluate('getComputedStyle(panel).visibility'), 'visible');
+  await client.evaluate('panel.querySelector("button").click()');
+  assert.equal(await client.evaluate('getComputedStyle(panel).visibility'), 'hidden');
+  for (const [width, height] of [[390, 440], [844, 390], [390, 844]]) {
+    await client.command('Emulation.setDeviceMetricsOverride', { mobile: true, width, height, deviceScaleFactor: 1 });
+    await until(() => client.evaluate('parseInt(document.documentElement.style.getPropertyValue("--c2w-height"))===' + height));
+    assert.equal(await client.evaluate('document.querySelector("#root").getBoundingClientRect().bottom <= innerHeight && document.documentElement.scrollWidth <= innerWidth'), true);
+  }
+  const uploads = await client.evaluate(`(async () => {
+    const original = HTMLInputElement.prototype.click;
+    HTMLInputElement.prototype.click = function () {};
+    try {
+      const choose = async files => {
+        const result = __C2W_MOBILE__.pick();
+        const input = document.querySelector('[data-c2w-picker]');
+        const transfer = new DataTransfer(); files.forEach(file => transfer.items.add(file));
+        input.files = transfer.files; input.dispatchEvent(new Event(files.length ? 'change' : 'cancel', { bubbles: true }));
+        return result;
+      };
+      const fetchOriginal = window.fetch;
+      const selected = await choose([new File(['A'], '中文.txt'), new File(['B'], 'two.txt')]);
+      const large = new File([], 'huge'); Object.defineProperty(large, 'size', {value: 105000000});
+      const rejected = await choose([large]).then(() => false, () => true);
+      const cancelled = await choose([]);
+      window.fetch = (url, options) => new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)));
+      const pending = choose([new File(['e'], 'cancel.txt')]);
+      await new Promise(resolve => setTimeout(resolve, 20)); document.querySelector('#c2w-upload').click();
+      const aborted = await pending;
+      window.fetch = async () => ({ok:false,json:async()=>({})});
+      const failed = await choose([new File(['C'],'bad.txt')]).then(() => false, () => true);
+      window.fetch = fetchOriginal;
+      return { selected, cancelled, aborted, rejected, failed, pending: document.querySelectorAll('[data-c2w-picker]').length };
+    } finally { HTMLInputElement.prototype.click = original; }
+  })()`);
+  assert.equal(uploads.cancelled, null); assert.equal(uploads.aborted, null); assert.ok(uploads.rejected && uploads.failed); assert.equal(uploads.pending, 0);
+  assert.deepEqual(uploads.selected.files.map(file => file.label), ['中文.txt', 'two.txt']);
+  assert.deepEqual(uploads.selected.files.map(file => fs.readFileSync(file.fsPath, 'utf8')), ['A', 'B']);
+  assert.deepEqual(await client.evaluate(`(async()=>{
+    const written = []; Object.defineProperty(navigator, 'clipboard', {configurable:true,value:{writeText:async v=>written.push(v)}});
+    await __C2W_MOBILE__.copy({'text/plain':Promise.resolve(new Blob(['hello']))});
+    await __C2W_MOBILE__.copy(Promise.resolve('world')); await __C2W_MOBILE__.copy('never',{aborted:true});
+    navigator.clipboard.writeText = async()=>{throw Error('denied')}; document.execCommand = () => false;
+    void __C2W_MOBILE__.copy('manual'); return written;
+  })()`), ['hello','world']);
+  await until(() => client.evaluate('document.querySelector("#c2w-clipboard textarea")?.value==="manual"'));
+  await client.evaluate('document.querySelector("#c2w-clipboard button").click()');
+  await client.command('Emulation.setTouchEmulationEnabled', { enabled: false });
+  await client.command('Emulation.clearDeviceMetricsOverride');
+  await until(() => client.evaluate('!__C2W_MOBILE__.active()'));
+  const clean = await openFresh();
+  const oldClient = bridge.client;
+  await oldClient.command('Page.reload');
+  await until(() => bridge.state === 'ready' && bridge.client !== oldClient);
+  await until(() => client.evaluate('performance.timeOrigin!==' + clean + '&&window.__C2W_METRICS__?.transport==="websocket"'));
+  assert.deepEqual(await client.evaluate('probeAppHostStartup()'), { ready: true, echo: true });
+  bridge.emit('reset');
+  await until(() => client.evaluate('Boolean(document.querySelector("#codex2web-status"))'));
+  const repeated = await client.evaluate('performance.timeOrigin');
+  await wait(850);
+  assert.equal(await client.evaluate('performance.timeOrigin'), repeated, 'two consecutive resets do not cause a reload loop');
+  // Simulate a foreground check after the session expired, without touching the test owner's cookie.
+  await openFresh();
+  await client.evaluate(`(() => {
+    document.querySelector('#draft').value = 'preserved on login';
+    const original = window.fetch;
+    window.fetch = (url, init) => String(url).startsWith('/api/client-status') || url === '/api/status'
+      ? Promise.resolve(new Response('{}', {status:401})) : original(url, init);
+    window.dispatchEvent(new Event('online'));
+  })()`);
+  await until(() => client.evaluate('document.querySelector("#codex2web-status a")?.target==="_blank"'));
+  assert.equal(await client.evaluate('document.querySelector("#draft").value'), 'preserved on login');
+  const selected = await openFresh();
+  await client.evaluate(`(() => {
+    sessionStorage.removeItem('codex2web.lastRecovery');
+    const original = window.fetch;
+    window.fetch = (url, options) => String(url).startsWith('/api/upload') ? new Promise(resolve => {
+      window.finishUpload = () => resolve(original(url, options));
+    }) : original(url, options);
+    const input = document.createElement('input'); input.type = 'file'; document.body.append(input);
+    const dt = new DataTransfer(); dt.items.add(new File(['only attachment'], 'pending.txt'));
+    input.files = dt.files; input.dispatchEvent(new Event('change', { bubbles: true })); input.remove();
+  })()`);
+  await until(() => client.evaluate('typeof finishUpload === "function"'));
+  bridge.emit('reset');
+  await until(() => client.evaluate('Boolean(document.querySelector("#codex2web-status"))'));
+  await wait(1000);
+  assert.equal(await client.evaluate('performance.timeOrigin'), selected, 'an upload survives a reset even after removal of its file input');
+  await client.evaluate('finishUpload()');
+  await wait(250);
+  assert.ok(await client.evaluate('__C2W_RECOVERY__.reason()'));
+  const beforeSend = await openFresh();
+  await bridge.client.evaluate('window.received=[]');
+  let dispatchCount = 0;
+  bridge.request = async (operation, args) => {
+    const value = await nativeRequest(operation, args);
+    if (operation === 'call' && args[1] === 'sendMessageFromView') { dispatchCount++; bridge.emit('reset'); await wait(150); }
+    return value;
+  };
+  await client.evaluate('void electronBridge.sendMessageFromView({type:"flow-probe",sequence:9}).catch(()=>{})');
+  await until(() => client.evaluate('Boolean(document.querySelector("#codex2web-status"))'));
+  await wait(900);
+  assert.equal(await client.evaluate('performance.timeOrigin'), beforeSend);
+  assert.equal(dispatchCount, 1);
+  assert.equal(await bridge.client.evaluate('received.length'), 1, 'a lost acknowledgement must never replay the request');
+  bridge.request = nativeRequest;
+  await openFresh();
+  const tab = await client.command('Target.createTarget', { url: gateway.address + '/codex/index.html' });
+  const listed = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
+  const second = await new CdpClient(listed.find(page => page.id === tab.targetId).webSocketDebuggerUrl).connect();
+  try {
+    await until(() => second.evaluate('window.__C2W_METRICS__?.transport==="websocket"'));
+    assert.deepEqual(await second.evaluate('probeAppHostStartup()'), { ready: true, echo: true });
+    assert.deepEqual(await client.evaluate('probeAppHostStartup()'), { ready: true, echo: true });
+    assert.equal((await bridge.request('inspect')).clients, 2);
+    await client.command('Target.closeTarget', { targetId: tab.targetId });
+    await until(async () => (await bridge.request('inspect')).clients === 1);
+    await client.command('Page.bringToFront');
+    assert.equal(await client.evaluate('electronBridge.sendMessageFromView({type:"flow-probe",sequence:12})'), 12);
+  } finally { second.close(); }
   } catch (error) { console.error(error.stack); throw error; }
 });
