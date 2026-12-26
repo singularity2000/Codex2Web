@@ -81,10 +81,21 @@
         </div>
         <div id="addresses"><p class="address-placeholder">开启后，这里会列出其他设备可用的访问地址。</p></div>
       </div>
+      <details id="devices" hidden>
+        <summary>已记住的设备</summary>
+        <p class="hint">关闭设备访问或更改密码会退出所有远程设备。</p>
+        <div id="device-list"></div>
+        <button type="button" id="revoke-all" class="text-button">退出所有远程设备</button>
+      </details>
+      <button type="button" class="secondary small" id="logout" hidden>退出并忘记此设备</button>
       <p id="network-feedback" class="feedback" role="status" hidden></p>
     </aside>
   </div>
 </main>
+<dialog id="revoke-dialog">
+  <h2>退出所有远程设备？</h2><p>所有远程连接会立即断开，下次需要重新输入密码。</p>
+  <div class="dialog-actions"><button id="revoke-cancel" class="secondary" type="button">取消</button><button id="revoke-confirm" class="primary" type="button">全部退出</button></div>
+</dialog>
 <dialog id="stop-dialog"><h2>停止网关？</h2><p>网页和手机将断开连接，Codex App 继续运行。</p><div class="dialog-actions"><button id="stop-cancel" class="secondary" type="button">取消</button><button id="stop-confirm" class="primary" type="button">停止网关</button></div></dialog>
 <dialog id="cache-dialog">
   <h2>清理界面缓存</h2>

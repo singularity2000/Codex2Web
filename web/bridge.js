@@ -155,7 +155,11 @@
     xhr.setRequestHeader('Content-Type', 'application/json'); xhr.setRequestHeader('X-C2W-CSRF', cfg.csrf);
     xhr.send(JSON.stringify({ operation: 'call', method, args: encoder(args), clientId: cfg.clientId }));
     const result = JSON.parse(xhr.responseText || '{}');
-    if (xhr.status !== 200) throw new Error(result.error || `接口 ${method} 尚未就绪`);
+    if (xhr.status !== 200) {
+      recovery.uncertain();
+      if ([401, 403].includes(xhr.status)) disconnect('授权已失效。');
+      throw new Error(result.error || `接口 ${method} 尚未就绪`);
+    }
     return decoder(result.result);
   }
   function relay(port, id, nativeReady = Promise.resolve()) {
@@ -270,6 +274,20 @@
       else disconnect('实时连接已断开，未确认的操作不会自动重发。请重新连接。');
     };
   }
+  // A sleeping device can resume with a stale socket before close/error arrives.
+  let checking = false;
+  async function checkClient() {
+    if (checking || document.hidden || !connected || pageClosed || socketFailure) return;
+    checking = true;
+    try {
+      const url = '/api/client-status?clientId=' + encodeURIComponent(cfg.clientId);
+      const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+      if (!response.ok || !(await response.json()).live) disconnect('连接需要恢复。');
+    } catch { disconnect('网关未响应。'); }
+    finally { checking = false; }
+  }
+  document.addEventListener('visibilitychange', checkClient);
+  window.addEventListener('online', checkClient);
   useSocket();
   window.addEventListener('pagehide', () => {
     pageClosed = true; clearTimeout(socketTimer); events?.close(); socket?.close();
@@ -313,13 +331,16 @@
   const target = {};
   for (const method of snapshot.methods || []) target[method] = (...args) => call(method, args);
   for (const method of snapshot.synchronousGetters || []) target[method] = (...args) => syncCall(method, args);
-  Object.assign(target, {
+  const desktopUserAgent = snapshot.desktopUserAgent || `Codex Desktop/${cfg.appVersion} (Windows NT 10.0; x64)`;
+  Object.assign(target, snapshot.display, {
+    sentryInitOptions: snapshot.sentry, desktopUserAgent, buildFlavor: snapshot.flavor,
+    preloadStartedAtMs: performance.timeOrigin,
     windowType: 'electron',
     getPreloadStartedAtMs: () => performance.timeOrigin,
     getSentryInitOptions: () => snapshot.sentry,
     getAppSessionId: () => snapshot.sessionId,
     getBuildFlavor: () => snapshot.flavor,
-    getDesktopUserAgent: () => `Codex Desktop/${cfg.appVersion} (Windows NT 10.0; x64)`,
+    getDesktopUserAgent: () => desktopUserAgent,
     getInitialSidebarBootstrap: () => snapshot.sidebar,
     getSystemThemeVariant: () => matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
     getSharedObjectSnapshotValue: key => {
@@ -345,30 +366,12 @@
   delete target.showContextMenu; delete target.showApplicationMenu;
   window.electronBridge = target;
   window.codexWindowType = 'electron';
-  document.documentElement.dataset.theme = target.getSystemThemeVariant();
+  Object.assign(document.documentElement.dataset, {
+    theme: target.getSystemThemeVariant(), codexWindowType: 'electron', codexOs: 'win32',
+    startupReducedMotion: target.initialReducedMotionPreference || 'system',
+  });
 
-  async function uploadFiles(files) {
-    recovery.uploading(true);
-    try { for (const file of files) {
-      if (filePaths.has(file)) continue;
-      const response = await fetch(`/api/upload?clientId=${cfg.clientId}&name=${encodeURIComponent(file.name)}`, { method: 'POST', headers: { 'X-C2W-CSRF': cfg.csrf }, body: file });
-      const result = await response.json(); if (!response.ok) throw new Error(result.error);
-      filePaths.set(file, result.path); recovery.attached();
-    } } finally { recovery.uploading(false); }
-  }
-  document.addEventListener('change', event => {
-    const files = [...(event.target.files || [])];
-    if (!files.length || files.every(file => filePaths.has(file))) return;
-    event.stopImmediatePropagation();
-    uploadFiles(files).then(() => event.target.dispatchEvent(new Event('change', { bubbles: true }))).catch(error => showNotice(error.message, true));
-  }, true);
-  document.addEventListener('drop', event => {
-    const files = [...(event.dataTransfer?.files || [])];
-    if (!files.length || files.every(file => filePaths.has(file))) return;
-    event.preventDefault(); event.stopImmediatePropagation();
-    const transfer = event.dataTransfer;
-    uploadFiles(files).then(() => event.target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }))).catch(error => showNotice(error.message, true));
-  }, true);
+  window.__C2W_MOBILE__?.install(cfg, filePaths);
   document.addEventListener('DOMContentLoaded', () => {
     const home = document.createElement('a'); home.id = 'codex2web-home'; home.href = '/'; home.target = '_blank'; home.rel = 'noopener'; home.textContent = recovery.text('网关', 'Gateway'); home.title = recovery.text('连接与诊断', 'Connection diagnostics'); document.body.append(home);
     const root = document.getElementById('root');

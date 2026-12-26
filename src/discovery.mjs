@@ -41,7 +41,9 @@ function inspectInstallation(root, packages) {
       archive = new AsarReader(webPath);
       if (!archive.entry('webview/index.html')) return;
     }
+    if (!/<head\b[^>]*>/i.test(archive.read('webview/index.html').toString('utf8'))) return;
     const pkg = metadata.json('package.json');
+    if (typeof pkg.version !== 'string' || !pkg.version) return;
     const preloadFile = '.vite/build/preload.js';
     const preload = metadata.entry(preloadFile) ? metadata.read(preloadFile).toString('utf8') : '';
     const channels = discoverChannels(preload);
@@ -50,7 +52,7 @@ function inspectInstallation(root, packages) {
     const asarBytes = fs.statSync(archive.file).size;
     const fingerprint = crypto.createHash('sha256');
     if (archive !== metadata) fingerprint.update(metadata.headerHash() + ':');
-    fingerprint.update('web-adapter-2:');
+    fingerprint.update('web-adapter-3:');
     fingerprint.update(sourceHeaderHash + ':' + asarBytes);
     const actualExe = fs.realpathSync(executable);
     return {

@@ -36,7 +36,11 @@ test('Windows gateway survives the launcher and its kill-on-close Job without Co
       csrf = status.csrf;
       const shutdown = await fetch(`${address}/api/shutdown`, { method: 'POST', headers: { cookie, 'X-C2W-CSRF': csrf }, signal: AbortSignal.timeout(3000) });
       assert.equal(shutdown.status, 200);
-      await wait(400);
+      for (let i = 0; i < 40; i++) {
+        try { process.kill(meta.pid, 0); } catch (error) { if (error.code === 'ESRCH') break; throw error; }
+        if (i === 39) throw new Error('Independent gateway did not stop');
+        await wait(100);
+      }
     } catch (error) {
       if (fs.existsSync(path.join(dir, 'gateway.json'))) throw error;
     }

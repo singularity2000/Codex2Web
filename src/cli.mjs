@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { AsarReader } from './asar.mjs';
+import { inspectAdapters } from './mobile-assets.mjs';
 import { discoverApp } from './discovery.mjs';
 import { startGateway } from './server.mjs';
 import { DATA_ROOT } from './paths.mjs';
@@ -10,10 +12,14 @@ const value = key => { const index = args.indexOf(key); return index >= 0 ? args
 try {
   if (command === 'doctor') {
     const app = discoverApp(value('--app'));
-    console.log(JSON.stringify({ app: { version: app.version, path: app.root, fingerprint: app.fingerprint, compatibleStructure: app.compatibleStructure, missing: app.missing,
+    const reader = new AsarReader(app.asarPath);
+    let adapters;
+    try { adapters = inspectAdapters(reader); } finally { reader.close(); }
+    const blocked = !app.compatibleStructure || app.launchTarget.kind === 'unregistered';
+    console.log(JSON.stringify({ status: blocked ? 'blocked' : adapters.limited.length ? 'limited' : 'ok', adapters, app: { version: app.version, path: app.root, fingerprint: app.fingerprint, compatibleStructure: app.compatibleStructure, missing: app.missing,
       webArchive: path.basename(app.asarPath), launch: app.launchTarget.kind, appId: app.launchTarget.appId },
       architecture: 'attach-to-running-app', dependencies: 'Node.js only', runtimeCopy: false, settings: path.join(DATA_ROOT, 'settings.json') }, null, 2));
-    if (!app.compatibleStructure || app.launchTarget.kind === 'unregistered') process.exitCode = 1;
+    if (blocked) process.exitCode = 1;
   } else if (command === 'start') {
     const port = Number(value('--port') || 4237);
     const cdpPort = Number(value('--cdp-port') || 9222);
@@ -32,4 +38,8 @@ try {
   } else {
     console.log('使用：node src/cli.mjs start [--lan] [--port 4237] [--cdp-port 9222] [--app 路径]\n诊断：node src/cli.mjs doctor');
   }
-} catch (error) { console.error(`Codex2Web：${error.message}`); process.exitCode = 1; }
+} catch (error) {
+  if (command === 'doctor') console.log(JSON.stringify({ status: 'blocked', error: error.message }));
+  else console.error(`Codex2Web：${error.message}`);
+  process.exitCode = 1;
+}

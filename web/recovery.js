@@ -12,6 +12,12 @@
   let selecting = 0, uploading = 0, attached = false, uncertain = false, composing = false;
   const draft = node => Boolean((node.value ?? node.textContent)?.trim() || node.querySelector('img,[data-attachment]'));
   const edited = new Set();
+  const fileDialogs = new Set();
+  document.addEventListener('click', event => {
+    const input = event.target;
+    if (input.type === 'file' && !input.dataset.c2wPicker) fileDialogs.add(input);
+  }, true);
+  for (const type of ['change', 'cancel']) document.addEventListener(type, event => fileDialogs.delete(event.target), true);
   document.addEventListener('input', event => {
     if (!event.target.matches?.(editor)) return;
     if (draft(event.target)) edited.add(event.target); else edited.delete(event.target);
@@ -19,7 +25,7 @@
   document.addEventListener('compositionstart', () => { composing = true; }, true);
   document.addEventListener('compositionend', () => { composing = false; }, true);
   function reason() {
-    if (selecting || uploading) return text('正在选择或上传附件，已保留当前页面。', 'Selecting or uploading files. This page has been preserved.');
+    if (selecting || uploading || fileDialogs.size) return text('正在选择或上传附件，已保留当前页面。', 'Selecting or uploading files. This page has been preserved.');
     if (uncertain) return text('有操作结果未确认，请检查主电脑。不会自动重发。', 'An action is unconfirmed. Check the host. Nothing will be resent.');
     if (attached || document.querySelector(files) || [...document.querySelectorAll('input[type="file"]')].some(n => n.files?.length)) {
       return text('可能有未发送的附件，已保留当前页面。', 'There may be unsent files. This page has been preserved.');
@@ -28,7 +34,7 @@
     if (composing || edited.size || [...document.querySelectorAll(editor)].some(draft)) {
       return text('请先保存草稿，再手动重连。', 'Save your draft before reconnecting.');
     }
-    if (!document.querySelector('[data-composer-input] :is(textarea,[contenteditable="true"]),.ProseMirror[contenteditable="true"]')) {
+    if (![...document.querySelectorAll('[data-composer-input] :is(textarea,[contenteditable="true"]),.ProseMirror[contenteditable="true"]')].some(node => node.getClientRects().length)) {
       return text('未能确认草稿状态，已保留当前页面。', 'Draft status unknown. This page has been preserved.');
     }
     return '';
@@ -53,6 +59,9 @@
         if (!warning || confirm(warning + text(' 刷新可能丢失未保存的内容，继续吗？', ' Reloading can discard unsaved work. Continue?'))) location.reload();
       };
       banner.append(button);
+    } else {
+      const close = document.createElement('button'); close.textContent = text('关闭', 'Close');
+      close.onclick = () => banner.remove(); banner.append(close);
     }
   }
   function schedule() {

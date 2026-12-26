@@ -7,7 +7,7 @@ let statusRequest;
 let gatewayOffline = false;
 let requestedLan;
 let storageState, storageRequest, cacheBusy = false;
-let addressState = '';
+let addressState = '', deviceState = '';
 const $ = selector => document.querySelector(selector);
 const feedback = (selector, message) => { $(selector).textContent = message; $(selector).hidden = !message; };
 class GatewayUnavailable extends Error {}
@@ -36,7 +36,7 @@ function unavailable(error) {
     : '检查与主电脑的网络连接，并在主电脑重开 Codex2Web。';
   $('#app-action').hidden = true;
   $('#open-workspace').hidden = true;
-  for (const selector of ['#password', '#network-consent', '#network-toggle', '#stop-open', '#connect', '#cache-open', '#cache-confirm']) $(selector).disabled = true;
+  for (const selector of ['#password', '#network-consent', '#network-toggle', '#stop-open', '#connect', '#revoke-all', '#logout', '#cache-open', '#cache-confirm']) $(selector).disabled = true;
   feedback('#action-message', error.message + ' 操作未自动重试。');
 }
 async function post(url, body = {}) {
@@ -74,6 +74,7 @@ function render(data) {
   $('#local-url').textContent = `http://127.0.0.1:${data.port}`;
   $('#lan-state').textContent = data.lan ? '已开启' : '仅本机';
   $('#access-form').hidden = !data.local;
+  renderDevices(data);
   $('#stop-open').hidden = !data.local;
   $('#cache-open').hidden = !data.local;
   $('#cache-open').disabled = cacheBusy || !storageState;
@@ -118,6 +119,39 @@ function render(data) {
   terminal.textContent = `Codex2Web ${data.gatewayVersion}\nApp ${data.app.version}\n${t('资源指纹')} ${data.app.fingerprint}\n${t('连接状态')} ${data.bridge.state}\n${t('本地调试端口')} ${data.bridge.port}\n${t(performanceInfo)}\n\n${data.diagnostics.map(item => `${new Date(item.at).toLocaleTimeString('zh-CN', { hour12: false })} ${t(item.message, false)}`).join('\n')}`;
   terminal.scrollTop = scrollTop;
 }
+function renderDevices({ devices = [], local, lan }) {
+  $('#logout').hidden = local; $('#logout').disabled = false;
+  $('#devices').hidden = !local || !lan; $('#revoke-all').disabled = false;
+  const next = JSON.stringify(devices);
+  if (deviceState === next) return;
+  deviceState = next;
+  const list = $('#device-list'); list.replaceChildren();
+  if (!devices.length) {
+    const empty = document.createElement('p'); empty.className = 'hint'; empty.textContent = '暂无记住的设备。'; list.append(empty);
+  }
+  for (const device of devices) {
+    const row = document.createElement('div'); row.className = 'device-row';
+    const name = document.createElement('span'); name.translate = false; name.textContent = device.name;
+    const date = document.createElement('small'); date.className = 'hint'; date.textContent = new Date(device.expires).toLocaleDateString();
+    date.title = '登录有效期至';
+    const remove = document.createElement('button'); remove.className = 'text-button'; remove.textContent = '撤销';
+    remove.onclick = () => revoke({ id: device.id }); row.append(name, date, remove); list.append(row);
+  }
+}
+async function revoke(choice) {
+  if (gatewayOffline || !current?.local) return;
+  try {
+    await post('/api/devices/revoke', choice);
+    feedback('#network-feedback', '已撤销设备授权。'); await status();
+  } catch (error) { unavailable(error); }
+}
+$('#revoke-all').onclick = () => $('#revoke-dialog').showModal();
+$('#revoke-cancel').onclick = () => $('#revoke-dialog').close();
+$('#revoke-confirm').onclick = () => { $('#revoke-dialog').close(); return revoke({ all: true }); };
+$('#logout').onclick = async () => {
+  try { await post('/api/logout'); location.replace('/'); }
+  catch (error) { unavailable(error); }
+};
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes)) return '无法统计';
   if (bytes === 0) return '0 B';

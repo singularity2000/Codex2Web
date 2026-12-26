@@ -43,7 +43,7 @@ export class AppLifecycle {
   async status(force = false) {
     if (!force && this.cached && Date.now() - this.checkedAt < 5000) return this.cached;
     const app = this.getApp();
-    if (!app.executable) return { running: false, available: false, starting: false };
+    if (!app?.executable) return { running: false, available: false, starting: false };
     const directory = path.dirname(app.executable).toLowerCase();
     const running = (await this.listRunning()).some(p => p.Path && path.dirname(p.Path).toLowerCase() === directory);
     this.checkedAt = Date.now();
@@ -56,11 +56,13 @@ export class AppLifecycle {
     return this.starting;
   }
   async startSafely() {
+    const app = this.getApp();
     const status = await this.status(true);
     if (Date.now() - (this.launchedAt || 0) < 20000) return { state: 'starting', message: 'Codex App 正在启动，请稍候，无需重复点击。' };
     if (status.running) return { state: 'needs-close', message: 'Codex App 仍在运行。任务结束后完全退出 App，再点“启动并连接”。' };
     if (!status.available) throw new Error('找不到已安装的 Codex App。');
-    const pid = await this.launchApp(this.getApp(), [
+    if (this.getApp()?.executable !== app.executable) throw new Error('Codex 安装已变化，请重新检测。');
+    const pid = await this.launchApp(app, [
       '--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${this.debugPort}`,
     ]);
     this.launchedAt = Date.now();

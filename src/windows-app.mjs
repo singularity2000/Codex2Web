@@ -34,10 +34,10 @@ export function windowsInstallations() {
 }
 
 // Keep the HTTP server responsive while checking for a new package on reconnect.
-export async function refreshInstallations() {
+export async function refreshInstallations(signal) {
   if (process.platform !== 'win32') return { running: [], packages: [] };
   try {
-    const { stdout } = await run('powershell.exe', queryArgs, queryOptions);
+    const { stdout } = await run('powershell.exe', queryArgs, { ...queryOptions, signal });
     return JSON.parse(stdout);
   } catch (cause) { throw new Error('无法读取 Windows 应用信息，请检查系统提示后重新检测。', { cause }); }
 }

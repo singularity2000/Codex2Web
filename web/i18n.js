@@ -8,6 +8,16 @@
     try { localStorage.setItem(key, language); } catch {}
   }
   const messages = {
+    'Codex 安装已变化，请重新检测。': 'The Codex installation changed. Check again.',
+    '在这台设备上记住登录 30 天': 'Remember this device for 30 days', '设备名称（可选）': 'Device name (optional)',
+    '例如，我的手机': 'For example, my phone', '登录有效期至': 'Login expires on',
+    '仅在私人设备上勾选。HTTP 未加密，请只使用可信网络或 VPN。': 'Only on private devices. HTTP is unencrypted. Use a trusted network or VPN.',
+    '已记住的设备': 'Remembered devices', '暂无记住的设备。': 'No remembered devices.', '撤销': 'Revoke',
+    '关闭设备访问或更改密码会退出所有远程设备。': 'Disabling access or changing the password signs out all remote devices.',
+    '退出所有远程设备': 'Sign out all remote devices', '退出所有远程设备？': 'Sign out all remote devices?',
+    '所有远程连接会立即断开，下次需要重新输入密码。': 'All remote devices will disconnect immediately and require a password next time.',
+    '退出并忘记此设备': 'Sign out and forget this device', '全部退出': 'Sign out all', '已撤销设备授权。': 'Device access revoked.',
+    '请重新选择设备。': 'Select a device again.', '已记住 32 台设备，请先在主电脑移除旧设备。': '32 devices saved. Remove an old device on the host first.',
     '请检查 Codex App': 'Check Codex App', '网关已启动，正在读取 Windows 应用信息。': 'Gateway running. Checking the Windows installation.',
     'Codex 安装资源不完整或无法读取，请等待更新完成后重新检测。': 'Some Codex files are missing or unreadable. Wait for the update to finish and check again.',
     '找不到可用的 Codex 桌面安装包。可用 --app 指定包含 resources/app.asar 的安装目录。': 'Codex desktop was not found. Use --app to select the folder containing resources/app.asar.',

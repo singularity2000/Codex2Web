@@ -42,3 +42,21 @@ test('channel detection supports old literals and ignores unused and conflicting
   assert.deepEqual(discoverChannels(source), ['codex_desktop:one', 'legacy']);
   assert.deepEqual(discoverChannels(source + '{const y="codex_desktop:two";r.ipcRenderer.send(y.x)}'), ['legacy']);
 });
+
+test('missing or corrupt webviews fail clearly and a missing channel is marked incompatible', t => {
+  const root = temporary(t, 'invalid');
+  const main = path.join(root, 'resources', 'app.asar');
+  const web = path.join(root, 'resources', 'webview.asar');
+  const inspect = () => discoverApp(root, { running: [], packages: [] });
+  writeAsar(main, metadata); fs.writeFileSync(path.join(root, 'Codex.exe'), 'fixture');
+  assert.throws(inspect, /资源不完整/);
+  fs.writeFileSync(web, 'broken');
+  assert.throws(inspect, /资源不完整/);
+  writeAsar(web, { 'webview/other.html': '<html></html>' });
+  assert.throws(inspect, /资源不完整/);
+  writeAsar(web, { 'webview/index.html': 'invalid entry' });
+  assert.throws(inspect, /资源不完整/);
+  writeAsar(web, ui); writeAsar(main, { ...metadata, '.vite/build/preload.js': '' });
+  assert.equal(inspect().compatibleStructure, false);
+  assert.equal(inspect().missing.length, 2);
+});

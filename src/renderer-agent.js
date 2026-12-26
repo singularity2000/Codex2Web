@@ -140,7 +140,14 @@
     closeClient,
     bootstrap() {
       const read = (name, fallback) => { try { return bridge[name]?.() ?? fallback; } catch { return fallback; } };
-      const sentry = read('getSentryInitOptions', {});
+      // Newer preloads expose bootstrap values as properties, earlier ones as getters.
+      // Only copy documented display/build fields. Never enumerate unrelated values.
+      const sentry = bridge.sentryInitOptions ?? read('getSentryInitOptions', {});
+      const desktopUserAgent = bridge.desktopUserAgent ?? read('getDesktopUserAgent', '');
+      const display = {};
+      for (const key of ['initialDisplays', 'initialReducedMotionPreference', 'initialOpaqueWindowSurfaceEnabled', 'usesStagingWidgetSandbox', 'intelMacBuild']) {
+        if (Object.hasOwn(bridge, key) && typeof bridge[key] !== 'function') display[key] = bridge[key];
+      }
       const getterValues = {};
       for (const name of staticGetters) {
         if (!synchronousGetters.includes(name) || bridge[name].length !== 0) continue;
@@ -151,8 +158,8 @@
         } catch { /* Preserve the native fallback for getters that throw. */ }
       }
       return encode({
-        version: sentry.appVersion || /Codex Desktop\/([^ ]+)/.exec(read('getDesktopUserAgent', ''))?.[1],
-        methods: [...nativeMethods], synchronousGetters, getterValues, sentry, flavor: read('getBuildFlavor', 'prod'),
+        version: sentry.appVersion || /Codex Desktop\/([^ ]+)/.exec(desktopUserAgent)?.[1] || getterValues.getAppVersion,
+        methods: [...nativeMethods], synchronousGetters, getterValues, sentry, desktopUserAgent, display, flavor: bridge.buildFlavor ?? read('getBuildFlavor', 'prod'),
         theme: read('getSystemThemeVariant', 'light'), sidebar: read('getInitialSidebarBootstrap', null),
         sessionId: read('getAppSessionId', ''), shared,
       });
