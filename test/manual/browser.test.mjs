@@ -9,7 +9,7 @@ import { DesktopBridge } from '../../src/desktop-bridge.mjs';
 import { CdpClient } from '../../src/cdp.mjs';
 import { writeAsar } from '../helpers/asar-fixture.mjs';
 import { startGateway } from '../../src/server.mjs';
-import { PROJECT_ROOT } from '../../src/paths.mjs';
+import { temporary, removeTemporary, tempRoot } from '../helpers/temporary.mjs';
 import { AsarReader } from '../../src/asar.mjs';
 import { extractStartupIcon } from '../../src/icon.mjs';
 
@@ -19,6 +19,15 @@ async function availablePort() { const server = net.createServer(); await new Pr
 
 const desktopHtml = `<!doctype html><title>fixture-app</title><script>
 window.received=[];window.liveCounter=42;
+addEventListener('message', event => {
+  const { type, hostId, generation } = event.data || {};
+  if (type === 'codex_desktop:connect-app-data-worker' && event.ports.length === 2) {
+    event.ports.forEach((port, i) => { port.onmessage = message => port.postMessage([i, message.data]); });
+  }
+  if (type === 'codex_desktop:connect-app-server-manager' && event.ports.length === 1) {
+    event.ports[0].onmessage = message => event.ports[0].postMessage([hostId, generation, message.data]);
+  }
+});
 window.electronBridge={
 isNewFeatureEnabled:()=>false,getLiveCounter:()=>liveCounter,getPlatform:()=>'win32',
 getSentryInitOptions:()=>({appVersion:'fixture-1'}),getBuildFlavor:()=>'prod',getSystemThemeVariant:()=>'light',getAppSessionId:()=>'fixture-session',getInitialSidebarBootstrap:()=>null,getSharedObjectSnapshotValue:key=>key==='theme'?'light':undefined,
@@ -38,6 +47,19 @@ const {port1,port2}=new MessageChannel();let ready=false,echo=false;const timer=
 port2.onmessage=e=>{if(e.data?.type==='host-ready')ready=true;if(e.data?.type==='startup-probe')echo=true;if(ready&&echo){clearTimeout(timer);port2.close();resolve({ready,echo});}};
 port2.start();window.postMessage({type:'connect-app-host',port:port1},location.origin,[port1]);port2.postMessage({type:'startup-probe'});
 });
+window.probeSplitPorts = async () => {
+  const roundtrip = async (type, count) => {
+    const channels = Array.from({ length: count }, () => new MessageChannel());
+    window.postMessage({ type, hostId: 'local', generation: 42 }, location.origin, channels.map(c => c.port2));
+    return Promise.all(channels.map(({ port1 }, i) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error('No reply from ' + type)), 5000);
+      port1.onmessage = event => { clearTimeout(timer); port1.close(); resolve(event.data); };
+      port1.postMessage('ping' + i);
+    })));
+  };
+  return [await roundtrip('codex_desktop:connect-app-data-worker', 2),
+    await roundtrip('codex_desktop:connect-app-server-manager', 1)];
+};
 window.probeBurst=count=>new Promise((resolve,reject)=>{
 const {port1,port2}=new MessageChannel();const values=[];let started;
 const timer=setTimeout(()=>reject(Error('burst timeout: '+document.querySelector('#codex2web-status')?.textContent)),10000);
@@ -70,8 +92,7 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
   // installed system browser in CI; do not install or use a user's profile.
   const chrome = (process.env.CI ? candidates.toReversed() : candidates).find(fs.existsSync);
   if (!chrome) { t.skip('No installed browser for protocol conformance test'); return; }
-  const work = path.join(PROJECT_ROOT, 'work'); fs.mkdirSync(work, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(work, 'integration-'));
+  const dir = temporary(null, 'integration');
   const fixture = http.createServer((_req, res) => { res.setHeader('Content-Type', 'text/html'); res.end(desktopHtml); });
   await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
   const debugPort = await availablePort();
@@ -100,8 +121,7 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
     fixture.closeAllConnections(); await new Promise(resolve => fixture.close(resolve));
     if (browser.exitCode === null) await Promise.race([new Promise(resolve => browser.once('exit', resolve)), wait(3000)]);
     if (browser.exitCode === null) browser.kill();
-    if (!fs.realpathSync(dir).startsWith(fs.realpathSync(work) + path.sep)) throw new Error('Unsafe cleanup');
-    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    await removeTemporary(dir);
   });
   try {
   try {
@@ -218,7 +238,7 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
   let previewDir;
   if (process.env.CODEX2WEB_UI_PREVIEW_DIR) {
     previewDir = path.resolve(process.env.CODEX2WEB_UI_PREVIEW_DIR);
-    const allowed = path.join(PROJECT_ROOT, 'outputs');
+    const allowed = path.join(tempRoot, 'codex2web-previews');
     if (previewDir !== allowed && !previewDir.startsWith(allowed + path.sep)) throw new Error('Unsafe preview directory');
     fs.mkdirSync(previewDir, { recursive: true });
   }
@@ -288,6 +308,8 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
   assert.deepEqual(await client.evaluate('window.probePort("git")'), { bytes: [1, 2, 255], integer: '777777777777777777' });
   assert.deepEqual(await client.evaluate('window.probePort("app-host")'), { bytes: [1, 2, 255], integer: '777777777777777777' });
   assert.deepEqual(await client.evaluate('window.probeAppHostStartup()'), { ready: true, echo: true });
+  const splitReplies = [[[0, 'ping0'], [1, 'ping1']], [['local', 42, 'ping0']]];
+  assert.deepEqual(await client.evaluate('window.probeSplitPorts()'), splitReplies);
   assert.equal(await client.evaluate('window.electronBridge.getSharedObjectSnapshotValue("theme")'), 'light');
   assert.equal(await client.evaluate('window.electronBridge.isNewFeatureEnabled() === false'), true);
   assert.equal(await client.evaluate('window.electronBridge.getLiveCounter()'), 42);
@@ -337,6 +359,7 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
   await client.command('Page.navigate', { url: `${remoteAddress}/codex/index.html` });
   await until(() => client.evaluate('typeof window.probeBurst==="function"&&window.__C2W_METRICS__?.transport==="http"'));
   const fallback = await client.evaluate('window.probeBurst(20)');
+  assert.deepEqual(await client.evaluate('window.probeSplitPorts()'), splitReplies);
   assert.deepEqual(fallback.values, pipelined.values);
   assert.ok(fallback.elapsed < 2500, `batched HTTP fallback took ${fallback.elapsed} ms`);
   const fallbackStartup = await client.evaluate('window.probeBurst(1200)');

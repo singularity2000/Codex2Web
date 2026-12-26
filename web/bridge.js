@@ -155,7 +155,9 @@
       entry.flushing = true;
       try {
         if (!connected) await ready;
-        if (metrics.transport !== 'websocket') await nativeReady;
+        // A worker creates two ports in one request. Its second port has a
+        // separate queue, so wait for registration before sending on either.
+        await nativeReady;
         while (entry.batch.length && !pageClosed && ports.has(id)) {
           const values = [];
           let bytes = 0;
@@ -170,8 +172,7 @@
     }
     port.addEventListener('message', event => {
       const data = encoder(event.data);
-      // Wait for the transport, not each remote acknowledgement. The connect
-      // request is enqueued before these sends; the gateway orders native ports.
+      // Queue messages immediately and await the shared connection in flush().
       entry.queue = entry.queue.then(async () => {
         if (pageClosed || !ports.has(id)) return;
         if (!connected) await Promise.race([ready, nativeReady]);
@@ -265,14 +266,35 @@
     void fetch('/api/client-close', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json', 'X-C2W-CSRF': cfg.csrf }, body: JSON.stringify({ clientId: cfg.clientId }) }).catch(() => {});
   });
   window.addEventListener('message', event => {
-    if (event.source !== window || event.data?.type !== 'connect-app-host') return;
-    const port = event.data.port || event.ports[0]; if (!port) return;
-    const id = crypto.randomUUID();
-    // Register before native startup messages arrive. HTTP waits for its connect
-    // acknowledgement; WebSocket sends rely on the gateway's per-port order.
-    const nativeReady = request({ operation: 'connect', portId: id });
-    relay(port, id, nativeReady);
-    nativeReady.catch(error => { port.close(); ports.delete(id); showNotice(error.message, true); });
+    if (event.source !== window) return;
+    const type = event.data?.type;
+    const connection = { operation: 'connect' };
+    let incomingPorts;
+    if (type === 'connect-app-host') {
+      const port = event.data.port || event.ports[0];
+      if (!port) return;
+      incomingPorts = [port];
+    } else {
+      if (event.origin !== location.origin) return;
+      incomingPorts = event.ports;
+      if (type === 'codex_desktop:connect-app-data-worker' && incomingPorts.length === 2) {
+        connection.kind = 'worker';
+        connection.second = crypto.randomUUID();
+      } else if (type === 'codex_desktop:connect-app-server-manager' && incomingPorts.length === 1) {
+        connection.kind = 'manager';
+        connection.hostId = event.data.hostId;
+        connection.generation = event.data.generation;
+      } else return;
+    }
+    // Install receivers before the desktop can send its startup messages.
+    connection.portId = crypto.randomUUID();
+    const ids = [connection.portId, connection.second];
+    const nativeReady = request(connection);
+    incomingPorts.forEach((port, i) => relay(port, ids[i], nativeReady));
+    nativeReady.catch(error => {
+      incomingPorts.forEach((port, i) => { port.close(); ports.delete(ids[i]); });
+      showNotice(error.message, true);
+    });
   });
 
   const target = {};

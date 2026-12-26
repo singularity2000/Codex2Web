@@ -9,16 +9,28 @@ import { AsarReader } from './asar.mjs';
 import { DesktopBridge } from './desktop-bridge.mjs';
 import { AppLifecycle } from './app-lifecycle.mjs';
 import { discoverApp } from './discovery.mjs';
+import { refreshInstallations } from './windows-app.mjs';
 import { PROJECT_ROOT, DATA_ROOT } from './paths.mjs';
 import { encode } from './wire.mjs';
 import { networkAccess } from './network.mjs';
 import { ResourceCache, contentEncoding, pack, sendResource } from './assets.mjs';
 import { upgradeSocket } from './websocket.mjs';
 import { StorageInventory } from './storage.mjs';
-import { extractStartupIcon } from './icon.mjs';
+import { extractStartupIcon, fallbackIcon } from './icon.mjs';
 
 const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff': 'font/woff', '.woff2': 'font/woff2', '.wasm': 'application/wasm' };
 const clientPattern = /^[a-f0-9-]{36}$/;
+function connectionArgs(clientId, { portId, kind, second, hostId, generation }) {
+  if (kind === undefined) return [clientId, portId];
+  if (kind === 'worker' && typeof second === 'string' && clientPattern.test(second) && second !== portId) {
+    return [clientId, portId, { kind, second }];
+  }
+  if (kind === 'manager' && typeof hostId === 'string' && hostId.length <= 512 &&
+      (typeof generation === 'string' || Number.isFinite(generation))) {
+    return [clientId, portId, { kind, hostId, generation }];
+  }
+  throw new Error('Invalid desktop connection');
+}
 const unzip = promisify(gunzip);
 const { version } = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
 
@@ -35,8 +47,11 @@ const readJson = async req => {
 };
 
 export async function startGateway(options = {}) {
-  let app = options.app || discoverApp(options.appPath);
-  let archive = new AsarReader(app.asarPath);
+  // Bring up diagnostics before asking Windows for the installed package.
+  let app = options.app;
+  let archive = app && new AsarReader(app.asarPath);
+  let discoveryError = '', checkedAt = 0;
+  const discover = options.discover || (async () => discoverApp(options.appPath, await refreshInstallations()));
   const dataRoot = options.dataRoot || DATA_ROOT;
   const metadataFile = options.metadataFile || path.join(dataRoot, 'gateway.json');
   const auth = new Auth(options.settingsFile || path.join(dataRoot, 'settings.json'));
@@ -84,11 +99,12 @@ export async function startGateway(options = {}) {
     return { url, addresses };
   }
   async function native(body, client, bytes = Buffer.byteLength(JSON.stringify(body))) {
-    const permitted = { call: ['call', [client.id, body.method, body.args]], connect: ['connect', [client.id, body.portId]],
+    const permitted = { call: ['call', [client.id, body.method, body.args]], connect: ['connect', null],
       send: ['send', [client.id, body.portId, body.data]], 'send-batch': ['sendBatch', [client.id, body.portId, body.data]], close: ['closePort', [client.id, body.portId]] };
     const entry = permitted[body.operation];
     if (!Object.hasOwn(permitted, body.operation) || client.pending >= 512 || client.pendingBytes + bytes > 16 * 1024 * 1024) throw new Error(Object.hasOwn(permitted, body.operation) ? '操作积压，请检查网络后重新连接。' : 'Unsupported operation');
     if (body.operation !== 'call' && !clientPattern.test(body.portId || '')) throw new Error('Invalid port');
+    if (body.operation === 'connect') entry[1] = connectionArgs(client.id, body);
     if (body.operation === 'send-batch' && (!Array.isArray(body.data) || !body.data.length || body.data.length > 64)) throw new Error('Invalid message batch');
     client.pending++; client.pendingBytes += bytes; client.metrics.requests++;
     const received = performance.now();
@@ -117,11 +133,37 @@ export async function startGateway(options = {}) {
   });
   bridge.on('reset', () => { for (const client of clients.values()) push(client, { type: 'reset', reason: 'App connection changed' }); });
 
-  async function connect() {
-    if (bridge.state === 'ready') return;
-    const current = options.app || discoverApp(options.appPath);
-    if (current.fingerprint !== app.fingerprint) { archive.close(); app = current; archive = new AsarReader(app.asarPath); assets.clear(); inventory.invalidate(); warmGeneration++; void warmAssets(); }
-    await bridge.connect();
+  let connecting;
+  const mismatch = () => bridge.state === 'ready' && bridge.snapshot?.version && bridge.snapshot.version !== app?.version;
+  function connect(force = false) {
+    if (stopping || (!force && bridge.state === 'ready' && !mismatch() && app)) return;
+    if (!connecting) connecting = refreshAndConnect(force).finally(() => { connecting = null; });
+    return connecting;
+  }
+  function retry() { connect()?.catch(error => bridge.log('error', error.message)); }
+  async function refreshAndConnect(force) {
+    // A closed desktop should not cause a PowerShell launch on every HTTP poll.
+    if (!options.app && (!app || force || bridge.state === 'disconnected' || mismatch() || Date.now() - checkedAt > 60000)) {
+      try {
+        const current = await discover();
+        if (stopping) return;
+        if (current.missing?.length) throw new Error('当前 Codex 缺少必要的通信接口，请检查兼容性。');
+        const changed = current.fingerprint !== app?.fingerprint || current.asarPath !== app?.asarPath;
+        if (changed) {
+          const replacement = new AsarReader(current.asarPath);
+          archive?.close(); archive = replacement;
+          assets.clear(); inventory.invalidate(); warmGeneration++;
+        }
+        app = current; checkedAt = Date.now(); discoveryError = '';
+        if (changed) void warmAssets();
+      } catch (error) {
+        if (stopping) return;
+        discoveryError = error.message;
+        bridge.log('error', discoveryError);
+        return;
+      }
+    }
+    if (bridge.state !== 'ready') await bridge.connect();
   }
   async function warmAssets() {
     const reader = archive, fingerprint = app.fingerprint;
@@ -175,10 +217,9 @@ export async function startGateway(options = {}) {
         return sendResource(req, res, value, mime[path.extname(file)], url.searchParams.get('v') === version ? 'private, max-age=31536000, immutable' : 'private, no-cache');
       }
       if (url.pathname === '/favicon.svg' && req.method === 'GET') {
-        const key = `${app.fingerprint}:favicon`;
-        const read = async () => extractStartupIcon((await archive.readAsync('webview/index.html')).toString('utf8')) || Buffer.alloc(0);
-        const raw = await assets.get(key, read);
-        if (!raw.data.length) { res.writeHead(204, { 'Cache-Control': 'no-cache' }); return res.end(); }
+        const reader = archive;
+        const key = (app?.fingerprint || 'default') + ':favicon';
+        const read = async () => reader && extractStartupIcon((await reader.readAsync('webview/index.html')).toString('utf8')) || fallbackIcon;
         const value = await assets.get(key, read, contentEncoding(req.headers['accept-encoding']));
         return sendResource(req, res, value, mime['.svg'], 'private, no-cache');
       }
@@ -211,20 +252,24 @@ export async function startGateway(options = {}) {
         } finally { cacheClearing = false; }
       }
       if (url.pathname === '/api/status') {
-        const appStatus = bridge.state === 'ready' ? { running: true, available: true } : await lifecycle.status();
-        return json(res, { csrf: session.csrf, gatewayVersion: version, app: { version: app.version, fingerprint: app.fingerprint, ...appStatus }, bridge: { state: bridge.state, port: bridge.port, version: bridge.snapshot?.version },
+        const error = discoveryError || (mismatch() ? '运行中的 App 和界面版本不同，请完成更新后重新检测。' : '');
+        const appStatus = !app || error ? { available: false, checking: !error, error } :
+          bridge.state === 'ready' ? { running: true, available: true } :
+          typeof app.running === 'boolean' ? { available: true, running: app.running, starting: Boolean(lifecycle.starting) || Date.now() - (lifecycle.launchedAt || 0) < 20000 } : await lifecycle.status();
+        return json(res, { csrf: session.csrf, gatewayVersion: version, app: { version: app?.version || '—', fingerprint: app?.fingerprint || '—', ...appStatus }, bridge: { state: bridge.state, port: bridge.port, version: bridge.snapshot?.version },
           passwordConfigured: Boolean(auth.settings.password), local: local && session.local, lan, networkChanging, networkError, port: server.address().port,
           addresses, diagnostics: bridge.diagnostics,
           performance: [...clients.values()].filter(client => local && session.local || client.sessionId === session.id).map(client => ({ transport: client.socket ? 'websocket' : 'http', pending: client.pending, ...client.metrics })) });
       }
-      if (url.pathname === '/api/connect' && req.method === 'POST') { await connect(); return json(res, { state: bridge.state }); }
+      if (url.pathname === '/api/connect' && req.method === 'POST') { await connect(true); return json(res, { state: bridge.state }); }
       if (url.pathname === '/api/app/start' && req.method === 'POST') {
         if (!local || !session.local) return json(res, { error: '请在主电脑连接 Codex App。' }, 403);
-        await connect();
+        await connect(true);
+        if (!app || discoveryError) return json(res, { error: discoveryError || '正在检测 Codex App' }, 503);
         if (bridge.state === 'ready') return json(res, { state: 'ready' });
         const result = await lifecycle.start();
         json(res, result);
-        if (result.state === 'starting') setTimeout(() => void connect().catch(error => bridge.log('error', error.message)), 1200);
+        if (result.state === 'starting') setTimeout(retry, 1200).unref();
         return;
       }
       if (url.pathname === '/api/password' && req.method === 'POST') {
@@ -293,8 +338,10 @@ export async function startGateway(options = {}) {
         const data = await readBody(req, 100 * 1024 * 1024); fs.writeFileSync(file, data);
         return json(res, { path: file, name, bytes: data.length });
       }
+      // Dynamic imports in split builds also request absolute URLs.
+      if (req.method === 'GET' && /^\/(?:assets|images|_octane)\//.test(url.pathname)) url.pathname = '/codex' + url.pathname;
       if (url.pathname.startsWith('/codex/')) {
-        if (bridge.state !== 'ready') { res.writeHead(302, { Location: '/' }); return res.end(); }
+        if (!archive || discoveryError || bridge.state !== 'ready') { res.writeHead(302, { Location: '/' }); return res.end(); }
         if (bridge.snapshot.version && bridge.snapshot.version !== app.version) return json(res, { error: `运行中的 App (${bridge.snapshot.version}) 与界面资源 (${app.version}) 版本不同。请完成 App 更新后重连。` }, 409);
         let relative = decodeURIComponent(url.pathname.slice('/codex/'.length)) || 'index.html';
         const versioned = /^_v\/([^/]+)\/(.*)$/.exec(relative);
@@ -313,8 +360,12 @@ export async function startGateway(options = {}) {
           const client = { id, sessionId: session.id, response: null, pending: 0, pendingBytes: 0, portQueues: new Map(), metrics: { requests: 0, lastQueueMs: 0, lastBridgeMs: 0, lastBrowserQueueMs: 0 }, timer: setTimeout(() => dispose(id), 60000) }; clients.set(id, client);
           const snapshot = await bridge.request('bootstrap');
           const config = JSON.stringify({ clientId: id, csrf: session.csrf, snapshot, appVersion: app.version }).replaceAll('<', '\\u003c');
-          let html = data.toString('utf8').replace(/<meta\b[^>]*http-equiv=["']Content-Security-Policy["'][^>]*>/gi, '');
-          html = html.replace('<head>', `<head><base href="/codex/_v/${encodeURIComponent(app.fingerprint)}/_cache/${cacheVersion}/"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><script>window.__C2W_CONFIG__=${config};</script><script src="/bridge.js?v=${version}&c=${cacheVersion}"></script><link rel="stylesheet" href="/mobile.css?v=${version}&c=${cacheVersion}">`);
+          let html = data.toString('utf8')
+            .replace(/<meta\b[^>]*http-equiv=["']Content-Security-Policy["'][^>]*>/gi, '')
+            .replace(/<base\b[^>]*>/gi, '')
+            // Let initial resources use the same versioned base as relative URLs.
+            .replace(/(<(?:script|link|img)\b[^>]*?\s(?:src|href)\s*=\s*["'])\/(?=(?:assets|images|_octane)\/)/gi, '$1');
+          html = html.replace('<head>', `<head><base href="/codex/_v/${encodeURIComponent(app.fingerprint)}/_cache/${cacheVersion}/"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><script>window.__C2W_CONFIG__=${config};</script><script src="/bridge.js?v=${version}&c=${cacheVersion}&app=${encodeURIComponent(app.fingerprint)}"></script><link rel="stylesheet" href="/mobile.css?v=${version}&c=${cacheVersion}">`);
           data = Buffer.from(html);
           const value = await pack(data, contentEncoding(req.headers['accept-encoding']));
           res.writeHead(200, { 'Content-Type': mime['.html'], 'Cache-Control': 'no-store', 'Content-Length': value.data.length,
@@ -362,15 +413,16 @@ export async function startGateway(options = {}) {
     } catch { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); }
   });
   const heartbeat = setInterval(() => { for (const client of clients.values()) if (client.response && !client.response.destroyed) (client.stream || client.response).write(': heartbeat\n\n'); }, 15000);
-  const reconnect = setInterval(() => { if (['disconnected', 'needs-setup'].includes(bridge.state)) void connect().catch(error => bridge.log('error', error.message)); }, 10000);
+  const reconnect = setInterval(() => { if (!discoveryError && bridge.state !== 'ready') retry(); }, 10000);
+  heartbeat.unref(); reconnect.unref();
   server.requestTimeout = 120000;
   server.keepAliveTimeout = 65000;
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, listenHost, resolve); });
   fs.mkdirSync(path.dirname(metadataFile), { recursive: true });
   gatewayMetadata = { pid: process.pid, port: server.address().port, startedAt: new Date().toISOString(), cacheVersion };
   fs.writeFileSync(metadataFile, JSON.stringify(gatewayMetadata));
-  void warmAssets();
-  void connect().catch(error => bridge.log('error', error.message));
+  if (archive) void warmAssets();
+  retry();
   async function changeNetwork(enabled) {
     const boundPort = server.address().port;
     const previous = lan;
@@ -396,8 +448,8 @@ export async function startGateway(options = {}) {
     clearInterval(heartbeat); clearInterval(reconnect);
     for (const id of [...clients.keys()]) dispose(id);
     await bridge.stop();
-    server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); archive.close();
+    server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); archive?.close();
     options.onStop?.();
   }
-  return { server, bridge, app, auth, stop, address: `http://127.0.0.1:${server.address().port}` };
+  return { server, bridge, get app() { return app; }, auth, stop, address: `http://127.0.0.1:${server.address().port}` };
 }

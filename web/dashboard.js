@@ -13,7 +13,7 @@ const feedback = (selector, message) => { $(selector).textContent = message; $(s
 class GatewayUnavailable extends Error {}
 async function request(url, options = {}) {
   let response;
-  try { response = await fetch(url, { ...options, signal: AbortSignal.timeout(15000) }); }
+  try { response = await fetch(url, { ...options, signal: AbortSignal.timeout(url === '/api/app/start' ? 45000 : 15000) }); }
   catch (error) { throw new GatewayUnavailable(error.name === 'TimeoutError' ? '网关响应超时。' : '无法连接网关。'); }
   const data = await response.json();
   if (!response.ok) {
@@ -50,7 +50,7 @@ function render(data) {
   $('#stop-open').disabled = false;
   $('#connect').disabled = false;
   if (recovered) feedback('#action-message', '网关已恢复。');
-  const connected = data.bridge.state === 'ready';
+  const connected = data.bridge.state === 'ready' && !data.app.error && !data.app.checking;
   const connecting = busy || data.app.starting || data.bridge.state === 'connecting';
   $('#state').textContent = connected ? '已连接' : connecting ? '正在连接' : '待连接';
   $('#app-action').hidden = connected || !data.local;
@@ -61,6 +61,14 @@ function render(data) {
   $('#state-text').textContent = connected ? '点击“打开工作区”会新开标签页，在侧边栏选择现有聊天。此页面可继续管理网关。' : connecting ? '连接完成后可打开工作区。' : data.app.running ? '任务结束后，保存工作并完全退出 App。保留此网页，再点“启动并连接”。' : '点击“启动并连接”，由网关打开桌面 App。';
   if (!data.local && !connected) { $('#step-title').textContent = '等待主电脑连接'; $('#state-text').textContent = '请在主电脑的启动页面连接 Codex App。'; }
   $('#app-state').innerHTML = `<i class="dot ${data.app.running ? 'good' : ''}"></i>${data.app.running ? 'App 已运行' : 'App 未运行'}`;
+  if (data.app.checking || data.app.error) {
+    $('#app-action').hidden = true;
+    $('#app-state').textContent = data.app.checking ? '检测 App' : 'App 状态待重新检测';
+    $('#state').textContent = data.app.checking ? '检测中' : '待连接';
+    $('#step-title').textContent = data.app.checking ? '正在检测 Codex App' : '请检查 Codex App';
+    $('#state-text').textContent = data.app.checking ? '网关已启动，正在读取 Windows 应用信息。' : data.app.error;
+    $('#connect').disabled = Boolean(data.app.checking);
+  }
   $('#version').textContent = data.app.version;
   $('#gateway-version').textContent = data.gatewayVersion;
   $('#local-url').textContent = `http://127.0.0.1:${data.port}`;
@@ -140,6 +148,7 @@ function renderStorage(data) {
     { name: '网关资源缓存', path: '主电脑网关进程内存，不写入磁盘', size: formatBytes(data.memory.bytes), copy: false, note: `${data.memory.entries} 份缓存内容，上限 ${formatBytes(data.memory.limit)}；网关进程总内存 ${formatBytes(data.memory.processBytes)}，并非全部是缓存。` },
     { name: '当前浏览器的下载缓存', path: '当前设备的浏览器资料目录；网页无法读取实际路径', size: '浏览器未提供', copy: false, note: '网页无法准确统计大小。可请求浏览器清理；不支持时请在浏览器设置中清理本站缓存。' },
   ];
+  if (!data.source.path) rows.shift();
   if (data.source.unpackedFiles) rows.splice(1, 0, { name: '未打包的界面资源', path: data.source.unpackedPath, size: formatBytes(data.source.unpackedBytes), note: `${data.source.unpackedFiles} 个界面文件由原 App 保存在安装包旁；按原包标注计入界面合计，只读复用。` });
   if (data.runtime.other.files) rows.push({ name: '其他运行文件', path: data.runtime.path, size: formatBytes(data.runtime.other.bytes), note: `${data.runtime.other.files} 个其他文件，仅统计，不自动删除。` });
   $('#storage-items').replaceChildren();

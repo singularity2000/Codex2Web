@@ -1,10 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { startGateway } from '../src/server.mjs';
-import { PROJECT_ROOT } from '../src/paths.mjs';
+import { temporary, removeTemporary } from './helpers/temporary.mjs';
 import { writeAsar } from './helpers/asar-fixture.mjs';
 import { connectSocket } from './helpers/socket-client.mjs';
 
@@ -30,17 +29,18 @@ class Bridge extends EventEmitter {
 }
 
 test('real-time transport authenticates upgrade, isolates clients and preserves pipelined port order', async t => {
-  const work = path.join(PROJECT_ROOT, 'work'); fs.mkdirSync(work, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(work, 'transport-'));
+  const dir = temporary(null, 'transport');
   const asarPath = path.join(dir, 'app.asar');
-  writeAsar(asarPath, { 'webview/index.html': '<html><head></head><body>fixture</body></html>', 'webview/assets/style.css': 'body{color:red}' });
+  writeAsar(asarPath, {
+    'webview/index.html': '<html><head><base href="file:///app/"><script type="module" src="/assets/main.js"></script></head><body>fixture</body></html>',
+    'webview/assets/style.css': 'body{color:red}', 'webview/assets/main.js': 'export default 1;',
+  });
   const bridge = new Bridge();
-  const gateway = await startGateway({ port: 0, bridge, settingsFile: path.join(dir, 'settings.json'), metadataFile: path.join(dir, 'gateway.json'), app: { asarPath, version: 'fixture', fingerprint: 'fixture-hash' } });
+  const gateway = await startGateway({ port: 0, bridge, dataRoot: dir, settingsFile: path.join(dir, 'settings.json'), metadataFile: path.join(dir, 'gateway.json'), app: { asarPath, version: 'fixture', fingerprint: 'fixture-hash' } });
   const peers = [];
   t.after(async () => {
     peers.forEach(peer => peer.close()); await gateway.stop();
-    if (!fs.realpathSync(dir).startsWith(fs.realpathSync(work) + path.sep)) throw new Error('Unsafe cleanup');
-    fs.rmSync(dir, { recursive: true, force: true });
+    await removeTemporary(dir);
   });
   async function page() {
     const root = await fetch(gateway.address);
@@ -51,6 +51,15 @@ test('real-time transport authenticates upgrade, isolates clients and preserves 
   }
   const a = await page(), b = await page();
   assert.ok(a.html.includes('/codex/_v/fixture-hash/'));
+  assert.equal(a.html.match(/<base\b/g).length, 1);
+  const base = new URL(/<base href="([^"]+)"/.exec(a.html)[1], gateway.address);
+  const entry = new URL(/<script type="module" src="([^"]+)"/.exec(a.html)[1], base);
+  assert.equal(entry.pathname, '/codex/_v/fixture-hash/_cache/1/assets/main.js');
+  const script = await fetch(entry, { headers: { Cookie: a.cookie } });
+  assert.match(script.headers.get('cache-control'), /immutable/);
+  const absolute = new URL('/assets/main.js', base);
+  assert.equal((await fetch(absolute)).status, 401);
+  assert.equal(await (await fetch(absolute, { headers: { Cookie: a.cookie } })).text(), await script.text());
   assert.notEqual(a.cfg.clientId, b.cfg.clientId);
   const url = `${gateway.address}/api/socket?clientId=${a.cfg.clientId}&compression=gzip`;
   const headers = { Cookie: a.cookie, Origin: gateway.address, 'Sec-WebSocket-Protocol': `c2w-v1.${a.cfg.csrf}` };

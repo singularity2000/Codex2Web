@@ -8,6 +8,12 @@
     try { localStorage.setItem(key, language); } catch {}
   }
   const messages = {
+    '请检查 Codex App': 'Check Codex App', '网关已启动，正在读取 Windows 应用信息。': 'Gateway running. Checking the Windows installation.',
+    'Codex 安装资源不完整或无法读取，请等待更新完成后重新检测。': 'Some Codex files are missing or unreadable. Wait for the update to finish and check again.',
+    '找不到可用的 Codex 桌面安装包。可用 --app 指定包含 resources/app.asar 的安装目录。': 'Codex desktop was not found. Use --app to select the folder containing resources/app.asar.',
+    '当前 Codex 缺少必要的通信接口，请检查兼容性。': 'This Codex version lacks required communication channels. Check compatibility.',
+    '运行中的 App 和界面版本不同，请完成更新后重新检测。': 'The running App and interface versions differ. Finish updating and check again.',
+    '无法读取 Windows 应用信息，请检查系统提示后重新检测。': 'Cannot read Windows app information. Check system prompts and try again.',
     'Codex2Web · 启动中心': 'Codex2Web · Launch center', 'Codex2Web · 连接': 'Codex2Web · Connect',
     '在浏览器里，继续使用主电脑上的 Codex。': 'Continue using Codex on your host PC, from a browser.',
     '任务在主电脑执行': 'Tasks run on the host', '项目源码 ↗': 'Source code ↗', '项目信息': 'Project information',
@@ -48,6 +54,8 @@
     '连接完成后可打开工作区。': 'Open the workspace when the connection is ready.',
     '任务结束后，保存工作并完全退出 App。保留此网页，再点“启动并连接”。': 'When tasks finish, save your work and fully quit the App. Keep this page open, then click “Start and connect”.',
     '点击“启动并连接”，由网关打开桌面 App。': 'Click “Start and connect” to open the desktop App.',
+    '无法确认 Codex 的 Windows 应用注册信息，请检查安装状态后重新检测。': 'Windows registration for Codex could not be verified. Check the installation and try again.',
+    'Windows 未能激活 Codex，请检查应用执行别名或修复应用注册后重试。': 'Windows could not activate Codex. Check its app execution alias or repair the app registration and try again.',
     '等待主电脑连接': 'Waiting for the host', '请在主电脑的启动页面连接 Codex App。': 'Connect Codex App from the host launch center.',
     'App 已运行': 'App running', 'App 未运行': 'App not running', '已开启': 'Enabled', '（可留空）': ' (optional)',
     '留空使用已设密码': 'Leave empty to keep the current password', '填写新密码可更换。': 'Enter a new password to change it.', '其他设备连接时需输入此密码。': 'Other devices must enter this password.',

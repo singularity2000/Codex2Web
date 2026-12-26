@@ -7,14 +7,8 @@ import { writeAsar } from './helpers/asar-fixture.mjs';
 import { derivePreloadMethods } from '../src/discovery.mjs';
 import { encode, decode } from '../src/wire.mjs';
 import { Auth } from '../src/auth.mjs';
-import { PROJECT_ROOT } from '../src/paths.mjs';
+import { temporary } from './helpers/temporary.mjs';
 
-function temporary(t) {
-  const work = path.join(PROJECT_ROOT, 'work'); fs.mkdirSync(work, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(work, 'unit-'));
-  t.after(() => { if (!fs.realpathSync(dir).startsWith(fs.realpathSync(work) + path.sep)) throw new Error('Unsafe cleanup'); fs.rmSync(dir, { recursive: true, force: true }); });
-  return dir;
-}
 test('ASAR reader preserves official resource bytes and rejects traversal', async t => {
   const file = path.join(temporary(t), 'fixture.asar');
   const bytes = Buffer.from([0, 255, 39, 128]);
@@ -50,4 +44,15 @@ test('passwords are hashed and sessions reject expired credentials', t => {
   assert.equal(auth.getSession({ headers: { cookie: `c2w_session=${session.id}` } }), session);
   session.expires = 0;
   assert.equal(auth.getSession({ headers: { cookie: `c2w_session=${session.id}` } }), null);
+});
+
+test('archive replacement lets pending reads finish before releasing the old file', async t => {
+  const file = path.join(temporary(t), 'old.asar');
+  writeAsar(file, { 'webview/a': 'old content' });
+  const reader = new AsarReader(file);
+  const read = reader.readAsync('webview/a');
+  reader.close();
+  assert.equal((await read).toString(), 'old content');
+  assert.equal(reader.fd, null);
+  await assert.rejects(reader.readAsync('webview/a'), /closed/);
 });

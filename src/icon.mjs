@@ -9,3 +9,6 @@ export function extractStartupIcon(html) {
   if (!viewBox || !paths.length || paths.join('').length > 65536) return null;
   return Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}"><style>path{fill:#202b25}@media(prefers-color-scheme:dark){path{fill:#ecf3e9}}</style>${paths.map(d => `<path d="${d}"/>`).join('')}</svg>`);
 }
+
+// An original terminal mark for split builds without a startup SVG.
+export const fallbackIcon = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#20684e"/><path d="m7 10 6 6-6 6m9 0h9" stroke="white" stroke-width="3" fill="none"/></svg>');

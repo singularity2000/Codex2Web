@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import path from 'node:path';
+import fs from 'node:fs';
 import net from 'node:net';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { PROJECT_ROOT } from '../../src/paths.mjs';
+import { temporary, removeTemporary } from '../helpers/temporary.mjs';
 
 const run = promisify(execFile);
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -18,8 +19,7 @@ async function availablePort() {
 }
 
 test('Windows gateway survives the launcher and its kill-on-close Job without Codex CLI', { skip: process.platform !== 'win32', timeout: 60000 }, async t => {
-  const work = path.join(PROJECT_ROOT, 'work'); fs.mkdirSync(work, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(work, "independent launch 'test'-"));
+  const dir = temporary(null, "independent launch 'test'");
   const port = await availablePort();
   let debugPort = await availablePort();
   while (debugPort === port) debugPort = await availablePort();
@@ -27,15 +27,20 @@ test('Windows gateway survives the launcher and its kill-on-close Job without Co
   let cookie, csrf;
   t.after(async () => {
     try {
+      const meta = JSON.parse(fs.readFileSync(path.join(dir, 'gateway.json'), 'utf8'));
+      const current = await (await fetch(address + '/api/health', { signal: AbortSignal.timeout(3000) })).json();
+      if (current.pid !== meta.pid || current.launcher !== 'windows-independent') throw new Error('Unexpected gateway');
       const response = await fetch(address, { signal: AbortSignal.timeout(3000) });
       cookie = response.headers.get('set-cookie')?.split(';')[0] || cookie;
-      const status = await (await fetch(`${address}/api/status`, { headers: { cookie }, signal: AbortSignal.timeout(3000) })).json();
+      const status = await (await fetch(`${address}/api/status`, { headers: { cookie }, signal: AbortSignal.timeout(15000) })).json();
       csrf = status.csrf;
-      await fetch(`${address}/api/shutdown`, { method: 'POST', headers: { cookie, 'X-C2W-CSRF': csrf }, signal: AbortSignal.timeout(3000) });
+      const shutdown = await fetch(`${address}/api/shutdown`, { method: 'POST', headers: { cookie, 'X-C2W-CSRF': csrf }, signal: AbortSignal.timeout(3000) });
+      assert.equal(shutdown.status, 200);
       await wait(400);
-    } catch {}
-    if (!fs.realpathSync(dir).startsWith(fs.realpathSync(work) + path.sep)) throw new Error('Unsafe cleanup');
-    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    } catch (error) {
+      if (fs.existsSync(path.join(dir, 'gateway.json'))) throw error;
+    }
+    await removeTemporary(dir);
   });
   await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
     path.join(PROJECT_ROOT, 'test', 'manual', 'helpers', 'job-owner.ps1'), '-ProjectDirectory', PROJECT_ROOT, '-DataDirectory', dir, '-Port', String(port), '-DebugPort', String(debugPort)],
@@ -47,6 +52,8 @@ test('Windows gateway survives the launcher and its kill-on-close Job without Co
   assert.equal(health.launcher, 'windows-independent');
   assert.ok(health.pid > 0);
   const firstPid = health.pid;
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'gateway.json'), 'utf8')).pid, firstPid);
+  t.diagnostic('Independent gateway responded after owner exit, PID ' + firstPid);
   await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
     path.join(PROJECT_ROOT, 'scripts', 'start.ps1'), '-NoBrowser', '-DataDirectory', dir, '-Port', String(port), '-DebugPort', String(debugPort)],
   { encoding: 'utf8', windowsHide: true, timeout: 15000 });

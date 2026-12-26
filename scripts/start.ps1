@@ -23,19 +23,13 @@ try {
         exit 0
     }
     . (Join-Path $PSScriptRoot 'independent-process.ps1')
-    $worker = Join-Path $PSScriptRoot 'run-gateway.ps1'
-    $powerShellExecutable = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    foreach ($filePath in @($worker, $nodeExecutable, $DataDirectory, $powerShellExecutable)) {
-        if ($filePath -match '["\r\n]') { throw '启动路径含有不支持的字符。' }
-    }
-    $quotedPaths = @($worker, $nodeExecutable, $DataDirectory, (Join-Path $DataDirectory 'bootstrap.log')) | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }
-    $invocation = '& {0} -NodeExecutable {1} -DataDirectory {2} -Port {3} -DebugPort {4}' -f $quotedPaths[0], $quotedPaths[1], $quotedPaths[2], $Port, $DebugPort
-    $workerCommand = '$ErrorActionPreference = ''Stop''; try { ' + $invocation + ' } catch { [IO.File]::WriteAllText(' + $quotedPaths[3] + ', ($_ | Out-String)); exit 1 }'
-    $commandLine = '"{0}" -NoProfile -NonInteractive -WindowStyle Hidden -Command "{1}"' -f $powerShellExecutable, $workerCommand
+    # WMI starts Node directly. No nested PowerShell command or quoting of the data path.
+    $worker = Join-Path $PSScriptRoot 'run-gateway.mjs'
+    $commandLine = '"{0}" "{1}" start --port {2} --cdp-port {3}' -f $nodeExecutable, $worker, $Port, $DebugPort
     [IO.File]::WriteAllText((Join-Path $DataDirectory 'stdout.log'), '', [Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllText((Join-Path $DataDirectory 'stderr.log'), '', [Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllText((Join-Path $DataDirectory 'bootstrap.log'), '', [Text.UTF8Encoding]::new($false))
-    $workerPid = Start-Codex2WebIndependentProcess -CommandLine $commandLine -WorkingDirectory $projectDirectory
+    $workerPid = Start-Codex2WebIndependentProcess -CommandLine $commandLine -WorkingDirectory $DataDirectory
     $startupClock = [Diagnostics.Stopwatch]::StartNew()
     while ($startupClock.Elapsed.TotalSeconds -lt 30) {
         Start-Sleep -Milliseconds 250
@@ -45,13 +39,13 @@ try {
             exit 0
         }
         if (-not (Get-Process -Id $workerPid -ErrorAction SilentlyContinue)) {
-            $failureLog = [string](Get-Content -LiteralPath (Join-Path $DataDirectory 'stderr.log') -Raw)
-            if ([string]::IsNullOrWhiteSpace($failureLog)) { $failureLog = [string](Get-Content -LiteralPath (Join-Path $DataDirectory 'bootstrap.log') -Raw) }
-            if ([string]::IsNullOrWhiteSpace($failureLog)) { $failureLog = '网关进程在启动完成前退出。请查看 .codex2web 目录中的启动日志。' }
+            $failureLog = [string](Get-Content -LiteralPath (Join-Path $DataDirectory 'stderr.log') -Encoding UTF8 -Raw)
+            if ([string]::IsNullOrWhiteSpace($failureLog)) { $failureLog = [string](Get-Content -LiteralPath (Join-Path $DataDirectory 'bootstrap.log') -Encoding UTF8 -Raw) }
+            if ([string]::IsNullOrWhiteSpace($failureLog)) { $failureLog = "Node.js 进程 $workerPid 在网关就绪前退出，未写入错误日志。请检查系统安全提示与 $DataDirectory。" }
             throw ([string]$failureLog).Trim()
         }
     }
-    throw "网关启动超时，请查看 $DataDirectory\stderr.log。"
+    throw "网关在 30 秒内未响应，请检查系统安全提示和 $DataDirectory\stderr.log。"
 } catch {
     if ($NoBrowser) { Write-Error $_.Exception.Message; exit 1 }
     Add-Type -AssemblyName System.Windows.Forms

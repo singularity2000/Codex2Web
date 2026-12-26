@@ -16,6 +16,12 @@
     'getElectronVersion', 'getNodeVersion', 'getDesktopUserAgent', 'getBuildFlavor', 'getAppSessionId',
     'isWindows', 'isMac', 'isLinux', 'isIntelMacBuild', 'isPackaged'];
   const ports = new Map();
+  const connectTypes = {
+    host: 'connect-app-host',
+    worker: 'codex_desktop:connect-app-data-worker',
+    manager: 'codex_desktop:connect-app-server-manager',
+  };
+  const connections = new Set(Object.values(connectTypes));
   const gitRequests = new Map();
   const shared = {};
   let stopped = false;
@@ -70,7 +76,7 @@
     if (event.source !== globalThis && !fromPreload || !event.data || typeof event.data !== 'object') return;
     const data = event.data;
     if (data.type === 'remote-hosted-pip-video-frame') return;
-    if (data.type === 'connect-app-host') return;
+    if (connections.has(data.type)) return;
     if (data.type === 'codex_desktop:git-worker-port') {
       const owner = gitRequests.get(data.requestId);
       if (!owner) return;
@@ -92,11 +98,26 @@
       try { return encode(await bridge[method](...input)); }
       catch (error) { if (method === 'connectGitWorker') gitRequests.delete(input[0]); throw error; }
     },
-    connect(clientId, portId) {
-      const { port1, port2 } = new MessageChannel();
-      register(port2, clientId, portId);
-      globalThis.postMessage({ type: 'connect-app-host', port: port1 }, globalThis.location.origin, [port1]);
-      return true;
+    connect(clientId, portId, { kind = 'host', second, hostId, generation } = {}) {
+      const ids = kind === 'worker' ? [portId, second] : [portId];
+      if (ids.some(id => !id || ports.has(id)) || new Set(ids).size !== ids.length) throw new Error('Invalid MessagePort');
+      const transfer = [];
+      try {
+        for (const id of ids) {
+          const { port1, port2 } = new MessageChannel();
+          register(port2, clientId, id);
+          transfer.push(port1);
+        }
+        const message = { type: connectTypes[kind] };
+        if (kind === 'host') message.port = transfer[0];
+        if (kind === 'manager') Object.assign(message, { hostId, generation });
+        globalThis.postMessage(message, globalThis.location.origin, transfer);
+        return true;
+      } catch (error) {
+        for (const id of ids) agent.closePort(clientId, id);
+        for (const port of transfer) port.close();
+        throw error;
+      }
     },
     send(clientId, portId, data) {
       const entry = ports.get(portId);
