@@ -36,7 +36,7 @@ connectGitWorker:async requestId=>{const {port1,port2}=new MessageChannel();port
 };
 addEventListener('message',e=>{if(e.data?.type==='connect-app-host'){const p=e.data.port||e.ports[0];p.onmessage=e=>p.postMessage(e.data);p.start();p.postMessage({type:'host-ready'});}});
 </script>`;
-const webHtml = String.raw`<!doctype html><html><head><title>mapped-ui</title></head><body><button id="send">发送</button><pre id="output"></pre><script>
+const webHtml = String.raw`<!doctype html><html><head><title>mapped-ui</title></head><body><div data-composer-input><textarea id="draft"></textarea></div><button id="send">发送</button><pre id="output"></pre><script>
 window.probePort=async type=>{const id=crypto.randomUUID();return new Promise(async(resolve,reject)=>{
 const timer=setTimeout(()=>reject(Error('port timeout')),10000);
 const use=p=>{p.onmessage=e=>{if(e.data?.type==='host-ready')return;clearTimeout(timer);resolve({bytes:[...e.data.bytes],integer:String(e.data.integer)});p.close();};p.start();p.postMessage({bytes:new Uint8Array([1,2,255]),integer:777777777777777777n});};
@@ -373,6 +373,64 @@ test('direct App attachment, mapped browser input, native Git ports and connecti
   assert.deepEqual(legacy.values, pipelined.values);
   assert.ok(legacy.elapsed > Math.max(pipelined.elapsed, fallback.elapsed) * 3, `serial HTTP ${legacy.elapsed} ms vs WebSocket ${pipelined.elapsed} / batched HTTP ${fallback.elapsed} ms`);
   console.log(`Simulated 200 ms RTT: 20 ordered messages WebSocket ${Math.round(pipelined.elapsed)} ms, batched HTTP fallback ${Math.round(fallback.elapsed)} ms, serial HTTP baseline ${Math.round(legacy.elapsed)} ms; 256 KB repeated payload ${uploadBytes} bytes upstream / ${compressedBytes} bytes downstream.`);
+  // A reset on SSE should preserve a real draft, even when the gateway is ready.
+  await client.command('Page.bringToFront');
+  await client.evaluate('document.querySelector("#draft").value="keep this draft"');
+  bridge.emit('reset');
+  await until(() => client.evaluate('Boolean(document.querySelector("#codex2web-status"))'));
+  await wait(1250);
+  assert.equal(await client.evaluate('document.querySelector("#draft").value'), 'keep this draft');
   await client.command('Page.removeScriptToEvaluateOnNewDocument', { identifier: fallbackScript.identifier });
+  const openFresh = async () => {
+    await client.command('Page.navigate', { url: gateway.address + '/codex/index.html' });
+    await until(() => client.evaluate('location.port==="' + gateway.server.address().port + '" && window.__C2W_METRICS__?.transport==="websocket" && document.readyState==="complete" && !document.querySelector("#codex2web-status")'));
+    await client.command('Page.bringToFront');
+    return client.evaluate('performance.timeOrigin');
+  };
+  const clean = await openFresh();
+  const oldClient = bridge.client;
+  await oldClient.command('Page.reload');
+  await until(() => bridge.state === 'ready' && bridge.client !== oldClient);
+  await until(() => client.evaluate('performance.timeOrigin!==' + clean + '&&window.__C2W_METRICS__?.transport==="websocket"'));
+  assert.deepEqual(await client.evaluate('probeAppHostStartup()'), { ready: true, echo: true });
+  bridge.emit('reset');
+  await until(() => client.evaluate('Boolean(document.querySelector("#codex2web-status"))'));
+  const repeated = await client.evaluate('performance.timeOrigin');
+  await wait(850);
+  assert.equal(await client.evaluate('performance.timeOrigin'), repeated, 'two consecutive resets do not cause a reload loop');
+  const selected = await openFresh();
+  await client.evaluate(`(() => {
+    sessionStorage.removeItem('codex2web.lastRecovery');
+    const original = window.fetch;
+    window.fetch = (url, options) => String(url).startsWith('/api/upload') ? new Promise(resolve => {
+      window.finishUpload = () => resolve(original(url, options));
+    }) : original(url, options);
+    const input = document.createElement('input'); input.type = 'file'; document.body.append(input);
+    const dt = new DataTransfer(); dt.items.add(new File(['only attachment'], 'pending.txt'));
+    input.files = dt.files; input.dispatchEvent(new Event('change', { bubbles: true })); input.remove();
+  })()`);
+  await until(() => client.evaluate('typeof finishUpload === "function"'));
+  bridge.emit('reset');
+  await until(() => client.evaluate('Boolean(document.querySelector("#codex2web-status"))'));
+  await wait(1000);
+  assert.equal(await client.evaluate('performance.timeOrigin'), selected, 'an upload survives a reset even after removal of its file input');
+  await client.evaluate('finishUpload()');
+  await wait(250);
+  assert.ok(await client.evaluate('__C2W_RECOVERY__.reason()'));
+  const beforeSend = await openFresh();
+  await bridge.client.evaluate('window.received=[]');
+  let dispatchCount = 0;
+  bridge.request = async (operation, args) => {
+    const value = await nativeRequest(operation, args);
+    if (operation === 'call' && args[1] === 'sendMessageFromView') { dispatchCount++; bridge.emit('reset'); await wait(150); }
+    return value;
+  };
+  await client.evaluate('void electronBridge.sendMessageFromView({type:"flow-probe",sequence:9}).catch(()=>{})');
+  await until(() => client.evaluate('Boolean(document.querySelector("#codex2web-status"))'));
+  await wait(900);
+  assert.equal(await client.evaluate('performance.timeOrigin'), beforeSend);
+  assert.equal(dispatchCount, 1);
+  assert.equal(await bridge.client.evaluate('received.length'), 1, 'a lost acknowledgement must never replay the request');
+  bridge.request = nativeRequest;
   } catch (error) { console.error(error.stack); throw error; }
 });

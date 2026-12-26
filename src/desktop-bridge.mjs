@@ -21,6 +21,7 @@ export class DesktopBridge extends EventEmitter {
     this.emit('diagnostic', this.diagnostics.at(-1));
   }
   async connect() {
+    if (this.state === 'stopped') return;
     if (this.connecting) return this.connecting;
     if (this.state === 'ready') return this.snapshot;
     this.connecting = this.attach().finally(() => { this.connecting = null; });
@@ -31,15 +32,18 @@ export class DesktopBridge extends EventEmitter {
     let targets;
     try { targets = await listTargets(this.port); }
     catch {
+      if (this.state === 'stopped') return;
       this.state = 'needs-setup';
       this.log('info', `尚未连接 App，请在启动中心按“你的下一步”操作（本地端口 ${this.port}）。`);
       return null;
     }
     for (const target of targets.filter(this.targetFilter)) {
+      if (this.state === 'stopped') return;
       const url = new URL(target.webSocketDebuggerUrl);
       if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) continue;
-      const client = await new CdpClient(url.href).connect();
+      const client = new CdpClient(url.href);
       try {
+        await client.connect();
         await client.command('Runtime.enable');
         if (!await client.evaluate('Boolean(globalThis.electronBridge)')) { client.close(); continue; }
         await client.command('Runtime.addBinding', { name: '__codex2webTransport' });
@@ -47,11 +51,17 @@ export class DesktopBridge extends EventEmitter {
           if (event.name !== '__codex2webTransport') return;
           try { this.emit('event', JSON.parse(event.payload)); } catch { this.log('error', 'App 发送了无法识别的桥接数据'); }
         });
+        // A renderer reload can replace the main world without closing CDP.
+        client.on('Runtime.executionContextsCleared', () => {
+          if (this.client === client) client.close();
+        });
         client.on('disconnected', () => {
           if (this.client !== client) return;
           this.client = null; this.state = 'disconnected'; this.emit('reset');
         });
+        if (this.state === 'stopped') { client.close(); return; }
         this.snapshot = decode(await client.evaluate(fs.readFileSync(path.join(PROJECT_ROOT, 'src', 'renderer-agent.js'), 'utf8')));
+        if (this.state === 'stopped') { client.close(); return; }
         this.client = client;
         this.state = 'ready';
         this.log('info', `已直接连接正在运行的 Codex ${this.snapshot.version || ''}`);
@@ -59,6 +69,7 @@ export class DesktopBridge extends EventEmitter {
         return this.snapshot;
       } catch (error) { client.close(); this.log('error', error.message); }
     }
+    if (this.state === 'stopped') return;
     this.state = 'needs-setup';
     this.log('error', '本地调试端口可访问，但没有找到 Codex 主界面。');
     return null;
