@@ -24,7 +24,7 @@ Tasks keep running on the host PC. You reuse the app's sign-in, projects, and ch
 
 ## Who is it for?
 
-Windows Codex users who want to follow tasks and access existing projects and chats from an Android phone, tablet, or another PC, particularly without creating another copy of the official runtime.
+Windows Codex users who want to follow tasks and access existing projects and chats from a phone, tablet, or another PC, particularly without creating another copy of the official runtime.
 
 The host PC, Codex app, and gateway must stay running. **Windows is the supported host platform. No cloud hosting or public relay service is included.**
 
@@ -48,7 +48,9 @@ Choose **Code → Download ZIP**, extract the repository to a normal folder, and
 启动 Codex2Web.cmd
 ```
 
-The launch center opens at `http://127.0.0.1:4237` by default. The launcher and management UI currently use Chinese labels.
+The launch center opens at `http://127.0.0.1:4237` by default. The launch center supports English and Simplified Chinese. The gateway starts before checking the installation. When an update finishes, use **Check connection** to retry discovery.
+
+Store installations use the Windows-registered entry point to preserve the identity required by the updater. Codex2Web leaves downloads and update settings to the app and Windows.
 
 ### 3. Connect according to the displayed state
 
@@ -75,7 +77,14 @@ Access is local-only by default. To connect a phone, tablet, or another PC:
 
 Addresses update automatically, including `100.*` VPN addresses and usable IPv6 addresses; connecting a VPN later requires no gateway restart. The password and sharing state are saved. Click **关闭设备访问** (Disable device access) to stop sharing. To change the password, disable sharing, enter a new password, and authorize access again.
 
-Remote speed depends on the host upload and VPN path. The official Codex UI stays unchanged.
+On a private device, opt in to **Remember this device for 30 days**. On the host, use **Remembered devices** to revoke one device or sign out all remote devices. Changing the password or disabling sharing also signs out remote devices. To remove your own device, select **Sign out and forget this device**.
+
+### 5. Phones and recovery
+
+- Small touch screens get a project drawer, a file chooser and selection copying. Uploads support multiple files, cancellation and up to 100 MiB per file. Check the composer before sending. Project folder selection stays on the desktop.
+- Text copying targets the current device. When the browser denies clipboard access, select the text manually.
+- After a disconnect, the gateway checks connectivity and only reloads a known empty editor with no pending work. Drafts, file selection, uploads, uncertain attachments and unconfirmed actions keep the original page open. Sign in again in a separate tab if access expires. Unconfirmed actions are never replayed automatically.
+- If prompted, copy your draft and check the host before reconnecting. Keeping a page open does not save drafts to disk.
 
 If access fails, check both devices' network / VPN and the host firewall; the project does not change firewall rules. If the gateway disconnects, reopen the launcher on the host and click **重新检测** (Check again). See **连接与诊断** (Connection diagnostics) for further clues.
 
@@ -110,7 +119,7 @@ The gateway reads official interface resources from the local app, forwards brow
 - Checked opening and closing model, reasoning, permission, attachment-entry, chat-action, and top-bar menus. This does not verify every menu action's submitted result.
 - Automated tests also cover messages, App Host / Git ports, authentication, and launcher lifecycle.
 - Native file dialogs, complex previews, picture-in-picture, browser tools, and document / spreadsheet / presentation features have not received complete validation.
-- An app renderer reload without a debugging-connection disconnect may require restarting the gateway.
+- For Codex `26.1218.51550`, the split archives, initial scripts and Windows package identity were checked. Renderer reload, phone layout and file handling were tested in an isolated browser. Live chats on this build, actual update downloads and physical phones still need validation.
 
 See [compatibility notes](docs/compatibility.md) for technical details (Chinese).
 
@@ -122,8 +131,8 @@ The launch center's **文件与缓存** (Files and cache) shows locations, sizes
 
 | Content | Location and purpose |
 | --- | --- |
-| Official interface resources | Read from the installed Codex `app.asar`; no full runtime copy |
-| Access settings | `settings.json`: sharing settings and password hash, never the plaintext password |
+| Official interface resources | Read from `app.asar` and the newer `webview.asar`. Adaptations apply to browser responses only. |
+| Access settings | `settings.json` holds sharing preferences, a password hash and optional token digests. The first migration backs up existing settings to `settings.json.pre-devices.bak`. |
 | Runtime information and logs | `gateway.json`, `gateway.log`, `stdout.log`, etc.: gateway state and connection records |
 | Browser uploads | `attachments/`: files that chats may still be using |
 | Gateway resource cache | Host memory; released when the gateway stops, not written to disk |
@@ -144,7 +153,7 @@ npm test
 npm run doctor
 ```
 
-`npm run test:browser` validates the bridge with an installed browser. `npm run test:windows` requires Windows and an installed app to validate launcher lifecycle. Both use isolated directories and debugging ports. See the [architecture notes](docs/architecture.md) for development details (Chinese).
+`npm run test:browser` validates the bridge with an installed browser. `npm run test:windows` checks independent startup and process reuse on Windows. Both use isolated directories and debugging ports. See the [architecture notes](docs/architecture.md) for development details (Chinese).
 
 Report issues with your OS, Node.js, and app versions, reproduction steps, and redacted errors on [Issues](https://github.com/singularity2000/Codex2Web/issues).
 

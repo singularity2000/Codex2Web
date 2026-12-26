@@ -22,11 +22,13 @@
 
 | 文件 | 职责 |
 | --- | --- |
+| `src/windows-app.mjs` | 查询运行进程和商店注册，区分进程路径、专属执行别名和应用 ID |
+| `src/mobile-assets.mjs` | 识别聊天文件选择和复制入口，按需适配浏览器响应并提供检测计数 |
 | `src/discovery.mjs` | 安装路径、版本、资源指纹与通道检测 |
 | `src/asar.mjs` | 只读访问官方归档 |
 | `src/cdp.mjs` | CDP 连接、超时和待处理请求清理 |
 | `src/desktop-bridge.mjs` | 选择 App renderer，注入和重建连接 |
-| `src/renderer-agent.js` | 调用原有 bridge，转发消息与端口 |
+| `src/renderer-agent.js` | 兼容属性式和函数式启动信息，调用原有 bridge，转发消息与端口 |
 | `src/server.mjs` | 认证、资源服务、客户端隔离、上传、管理接口 |
 | `src/network.mjs` | 动态读取网卡地址，生成 IPv4／IPv6 访问网址和 Host 白名单 |
 | `src/websocket.mjs` | 基于 Node 内置模块的 WebSocket 帧、双向 gzip、保序、心跳与背压 |
@@ -34,17 +36,21 @@
 | `src/storage.mjs` | 只读统计文件位置与大小，区分运行文件、只读来源和内存缓存 |
 | `src/icon.mjs` | 从本机 App 启动页提取 Logo 几何路径，供页头和标签页使用 |
 | `src/app-lifecycle.mjs` | App 状态检测和安全启动 |
-| `web/bridge.js` | 网页调用适配、MessagePort 中继和文件输入处理 |
+| `web/bridge.js` | 网页调用适配和 MessagePort 中继 |
+| `web/recovery.js` | 限次重连探测、草稿与附件保护 |
+| `web/mobile.js` | 触控布局、文件选择、上传与本机复制 |
 | `web/theme.js` | 启动中心的明暗模式、14 组配色及浏览器偏好保存 |
 | `web/i18n.js` | 启动中心中英切换、首次语言检测与路径保护 |
 | `.github/workflows/release.yml` | 跨平台检查后打包源码、校验文件并发布 Release |
 | `scripts/start.ps1` | 唯一 CMD 的后台启动入口 |
 | `scripts/independent-process.ps1` | 经 Windows WMI 创建独立隐藏进程 |
-| `scripts/run-gateway.ps1` | 工作目录、运行数据目录和启动日志 |
+| `scripts/run-gateway.mjs` | 从 Windows 工作目录取得隔离数据路径并写入启动日志 |
 
 ## 消息与端口
 
 官方 preload 使用 `dispatchEvent(new MessageEvent('message', { data }))`，其 `source=null`、`origin=''`；窗口 `postMessage` 的 source 则为同一窗口。适配层接收两者并拒绝其他窗口／iframe 的消息。
+
+新版数据 worker 在同一条连接消息中注册两个端口。manager 传递单端口及 hostId、generation。两端先装好接收器，发送前等待桌面注册完成。桌面主执行环境重建后，网关关闭旧调试连接并重新检测。网页只用只读请求判断是否可以恢复，限制五轮自动探测和每个标签页 30 秒最多一次自动刷新。
 
 App Host 首批回复可能先于 HTTP 连接确认到达。浏览器立即注册端口接收端，待发队列则等待原生连接完成，避免丢失初始化消息或提前发送。端口数据保持顺序，二进制、BigInt 和 undefined 使用可逆编码。
 
@@ -70,7 +76,9 @@ WebSocket 初次连接不可用时回退 HTTP／SSE。同一端口最多合并 6
 
 ## Windows 生命周期
 
-普通 `Start-Process` 和 Node 的 `detached` 不保证脱离调用方的 Job Object。启动入口通过 WMI 创建后台进程，并用互斥锁合并并发启动；不安装服务或计划任务。
+普通 `Start-Process` 和 Node 的 `detached` 不保证脱离调用方的 Job Object。启动入口通过 WMI 直接创建 Node.js 进程，使用互斥锁合并重复启动。网关先监听，再异步检测安装包。错误显示在启动中心，用户可重新检测。
+
+进程识别使用真实 EXE 路径。商店版优先使用路径已匹配的专属别名，别名不可用时通过 `IApplicationActivationManager` 激活注册应用。身份不明时停止启动。普通安装继续使用原 EXE。
 
 App 正在运行而接口未开启时，启动器只提示用户保存并退出，不强制结束进程。停止网关只移除本网关的监听和端口，不关闭 App。
 
@@ -80,10 +88,12 @@ App 正在运行而接口未开启时，启动器只提示用户保存并退出�
 
 - `npm test`：无需 App 的归档、数据传输、认证、管理与进程检测检查。
 - `npm run test:browser`：使用已安装 Chrome／Edge 和受控接口验证消息、App Host／Git 端口、初始化竞态及清理。
-- `npm run test:windows`：需要已安装 App；让一次性启动器进入退出即清理子进程的 Job，确认网关独立存活。使用独立调试端口，不接入正在使用的 App。
+- `npm run test:windows` 在 Windows 上让一次性启动器进入退出即清理子进程的 Job，确认网关独立存活。使用独立调试端口，不接入正在使用的 App。
 - `npm run doctor`：只读检查本机安装包结构，不代表完整功能已兼容。
 
-测试归档生成器只存在于 `test/helpers/asar-fixture.mjs`，不参与生产运行。临时文件位于 Git 已忽略的 `work/`，正常测试结束后会清理。
+GitHub Actions 在 Windows 和 Linux 上使用 Node.js 22 和 24 运行常规测试，另在 Windows 上运行浏览器与独立启动测试。
+
+测试归档生成器只存在于 `test/helpers/asar-fixture.mjs`，不参与生产运行。测试文件默认使用系统临时目录，支持 `CODEX2WEB_TEST_TMP` 指定独立目录。测试完成后清理自己的随机子目录。可选截图目录 `CODEX2WEB_UI_PREVIEW_DIR` 只能位于测试临时目录下的 `codex2web-previews/` 中。
 
 ## 认证与边界
 
@@ -94,5 +104,7 @@ WebSocket 升级同样检查 Host、Origin、会话、客户端归属和 CSRF；
 共享需在主电脑勾选授权并配置密码；开启后通过双栈监听所有网卡，关闭后恢复只监听 `127.0.0.1`。Host 白名单随网卡变化更新，不按 IPv4 网段筛选，支持启动网关后再连接 VPN。地址列表不包含回环地址或浏览器无法直接打开的 IPv6 链路本地地址。
 
 可信本机访问不要求额外登录。反向代理若把远程请求表现为本机连接，需要额外认证，不可直接当作已支持的公网方案。
+
+远程会话默认保存在内存中，有效期 24 小时。用户主动勾选后，浏览器可保留最长 30 天的 HttpOnly Cookie，主机持久化随机令牌的摘要、设备标识、名称和固定到期时间。重启后恢复时重新生成 CSRF 值。每台主机最多记住 32 台设备。撤销会移除会话并立即清理关联的实时连接，过期会话每 15 秒清理一次。
 
 更多限制见 [compatibility.md](compatibility.md)。
